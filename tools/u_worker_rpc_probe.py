@@ -29,6 +29,7 @@ SHARE_SCHEMA = "u_worker_rpc_share_v1"
 SHARE_LIMIT = 40960
 SUMMARY_FIELDS = (
     "case", "rank", "status", "clock_status", "rpc_wait_count", "rpc_wait_wall_ms",
+    "measured_wall_ms", "outside_measured_window_ms",
     "hc_covered_ms", "device_execution_covered_ms", "outside_hc_ms",
     "not_covered_by_recorded_execution_ms", "rpc_dequeue_scope_only_count",
     "rpc_dequeue_count", "rpc_context_unverified_count", "worker_call_count", "worker_call_gap_count",
@@ -37,7 +38,8 @@ SUMMARY_FIELDS = (
     "dp_entry_after_draft_hc_end_max_ms", "error",
 )
 _NS_FIELDS = (
-    "rpc_wait_wall", "hc_covered", "device_execution_covered", "outside_hc",
+    "rpc_wait_wall", "measured_wall", "outside_measured_window",
+    "hc_covered", "device_execution_covered", "outside_hc",
     "not_covered_by_recorded_execution", "dp_wait_wall",
 )
 
