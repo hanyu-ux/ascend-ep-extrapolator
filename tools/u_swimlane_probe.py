@@ -29,7 +29,7 @@ from ep128_swimlane_links import export_device_catalog, export_device_task_links
 
 
 SCHEMA = "u_swimlane_v3"
-EXPORT_VERSION = "20261126.5.indexed_device_sources"
+EXPORT_VERSION = "20261130.1.native_engine_evidence"
 TEXT_CHUNK = 60000
 ROLE_KEYS = ("outer_propose", "runner_inputs", "runner_attn", "state_attn")
 HOST_LANE_KEYS = ("outer_propose", "preparation_dp_aggregate", "runner_inputs", "runner_attn", "state_attn")

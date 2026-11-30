@@ -32,6 +32,11 @@ _NS_FIELDS = (
     "node_start_ns", "node_end_ns", "enqueue_start_ns", "enqueue_end_ns",
     "dequeue_start_ns", "dequeue_end_ns", "queue_wait_ns", "submit_to_device_ns",
 )
+_TRACE_ENGINE_FIELDS = (
+    "native_engine_hints", "core_type", "engine", "engine_type", "process_name", "thread_name",
+    "process_metadata_event_indexes", "thread_metadata_event_indexes",
+    "process_metadata_names", "thread_metadata_names", "device_process_verified", "device_classification",
+)
 _LIMITATIONS = (
     "Device source status is resolved by the unchanged core, not by nearby Host timing.",
     "LINKED confirms the core source chain; a Python function needs exact source-event identity or an explicit parent-ID path for a solid arrow.",
@@ -542,6 +547,11 @@ def _catalog(capture, trace_device_events=()):
                   "csv_row_index": row, "trace_event_index": None, "trace_event_indexes": [],
                   "catalog_identity_status": "AMBIGUOUS_CSV_ROW" if multiplicity[row] > 1 else "CSV_ROW_IDENTITY",
                   "counts_as_independent_task": multiplicity[row] == 1}
+        pmu = getattr(task, "pmu", None)
+        if isinstance(pmu, dict):
+            native_core = {key: deepcopy(pmu[key]) for key in ("core_type", "core_types", "native_engine_hints") if key in pmu}
+            if native_core:
+                record["pmu"] = native_core
         tasks.append(record)
         by_shape[(task.name, int(task.start_ns), int(task.end_ns))].append(record)
         if multiplicity[row] == 1:
@@ -592,6 +602,7 @@ def _catalog(capture, trace_device_events=()):
                       "counts_as_independent_task": True, "category": event.get("cat"),
                       "trace_pid": event.get("pid"), "trace_tid": event.get("tid"),
                       "connection_id": event.get("connection_id"), "correlation_id": event.get("correlation_id")}
+            record.update({key: deepcopy(event[key]) for key in _TRACE_ENGINE_FIELDS if key in event})
             tasks.append(record)
             event.update(catalog_match_status="TRACE_ONLY", represented_by_task_key=record["task_key"])
         observations.append(event)
