@@ -8,7 +8,6 @@ types and clock failures remain explicit. Python 3.10+, standard library only.
 """
 
 import argparse
-from collections import Counter
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from contextlib import ExitStack, redirect_stdout
 import csv
@@ -20,13 +19,14 @@ import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import profile_ep128 as core
+from ep128_json_stream import iter_case_index, read_json as stream_read_json
 from ep128_device_engines import build_engine_summary
+from ep128_device_engine_output import merge_case_csvs, save_case
 from ep128_swimlane_links import export_device_catalog
 from ep128_swimlane_trace import collect_host_events
-from tools.u_swimlane_probe import wire
 
 
-VERSION = "20261130.1.native_device_engines"
+VERSION = "20261130.2.stream_selected_case"
 SCHEMA = "u_device_engine_export_v1"
 _TASK_IDENTITY = ("source_kind", "csv_row_index", "trace_event_index", "name", "op_type",
                   "start_ns", "end_ns", "device_id", "stream_id", "task_id", "model_id",
@@ -34,8 +34,7 @@ _TASK_IDENTITY = ("source_kind", "csv_row_index", "trace_event_index", "name", "
 
 
 def read_json(path):
-    with core._io_path(path).open(encoding="utf-8-sig") as stream:
-        return json.load(stream)
+    return stream_read_json(path)
 
 
 def stamp(path):
@@ -43,47 +42,69 @@ def stamp(path):
     return info.st_size, info.st_mtime_ns
 
 
-def saved_cases(source, rank):
-    """Prefer durable per-case files, including completed interrupted runs."""
+def saved_cases(source, rank, names=None, progress=None):
+    """Index identities without materializing any saved case/proof tree."""
     source = core._source_path(source)
+    index_paths = None
     if core._io_path(source).is_dir():
-        progress = source / ("u_swimlane_" + rank + "_progress.json")
-        if core._io_path(progress).is_file():
+        progress_file = source / ("u_swimlane_" + rank + "_progress.json")
+        if core._io_path(progress_file).is_file():
             paths = []
             root = source.resolve()
-            for raw in read_json(progress).get("checkpoint_files", []):
+            for raw in read_json(progress_file).get("checkpoint_files", []):
                 path = core._source_path(source / raw)
                 if not path.is_relative_to(root):
                     raise ValueError("Checkpoint path escapes the saved output directory")
                 paths.append(path)
             if not paths:
                 raise ValueError("No completed case checkpoints in saved output")
+            # A complete status table is a small ordered hint, not proof. The
+            # selected checkpoint's own case/rank is always verified below.
+            status = source / ("u_swimlane_" + rank + "_status.csv")
+            if names is not None and core._io_path(status).is_file():
+                with core._io_path(status).open(encoding="utf-8-sig", newline="") as stream:
+                    rows = list(csv.DictReader(stream))
+                keys = [row.get("case") for row in rows]
+                if (len(rows) == len(paths) and len(set(keys)) == len(keys)
+                        and all(isinstance(key, str) and key for key in keys)
+                        and all(row.get("rank") == rank for row in rows)):
+                    index_paths = [path for path, row in zip(paths, rows) if row["case"] in names]
         else:
             paths = [source / ("u_swimlane_" + rank + ".json")]
     else:
         paths = [source]
     found = {}
-    for path in paths:
-        data = read_json(path)
-        entries = data.get("cases") if "cases" in data else [data]
-        if not isinstance(entries, list):
-            raise ValueError("Expected a swimlane JSON or a per-case checkpoint")
-        for entry in entries:
-            if not isinstance(entry, dict) or entry.get("rank") != rank:
-                continue
-            name = entry.get("case")
-            if not isinstance(name, str) or not name or name in found:
-                raise ValueError("Duplicate or invalid saved case identity")
-            # A per-case file is loaded in its worker, not sent across Windows
-            # process pipes as a very large proof tree. Legacy full JSON works
-            # too, but should not be preferred over existing case checkpoints.
-            found[name] = {"path": str(path), "single_case": "cases" not in data,
-                           "inline": None if "cases" not in data else entry}
+    for path in paths if index_paths is None else index_paths:
+        if progress:
+            progress("Indexing saved case headers: " + str(path))
+        indexed = iter_case_index(path, rank, names, progress=progress)
+        if set(found).intersection(indexed):
+            raise ValueError("Duplicate saved case identity across checkpoints")
+        found.update(indexed)
     return found, paths
 
 
-def load_case(reference):
-    return read_json(reference["path"]) if reference["single_case"] else reference["inline"]
+def load_case(reference, projection=False):
+    selection = {key: None for key in ("case", "rank", "bs", "S", "status", "kernel_sha256", "rounds",
+                 "trace", "host_events", "suggested_round_id")} if projection else None
+    if projection:
+        selection["device_task_links"] = {key: None for key in (
+            "device_tasks", "links", "task_edges", "source_events", "task_round_bindings",
+            "status", "trace_sha256", "clock_alignment_status")}
+    if "stream_range" in reference:
+        path = reference["path"]
+        if list(stamp(path)) != reference["source_stamp"]:
+            raise ValueError("Saved JSON changed after case indexing")
+        start, end = reference["stream_range"]
+        result = stream_read_json(path, start=start, end=end, select_fields=selection)
+        if result.get("case") != reference["case_name"] or result.get("rank") != reference["rank"]:
+            raise ValueError("Saved case/rank identity changed after indexing")
+        return result
+    # Small in-memory references remain supported by the public analysis API.
+    if not reference["single_case"]:
+        result = reference["inline"]
+        return {key: result[key] for key in selection if key in result} if projection else result
+    return stream_read_json(reference["path"], select_fields=selection)
 
 
 def identity(task):
@@ -134,8 +155,10 @@ def reuse_sources(previous, fresh, round_ids):
 def analyze_case(item, config, base, rank, reference, round_ids=(), progress=print):
     result = {"case": item["name"], "rank": rank, "status": "ERROR", "error": None,
               "export_version": VERSION, "rounds": [], "trace_passes": 0}
+    capture = previous = host = fresh = selected = rounds = None
+    catalog_ready = False
     try:
-        previous = load_case(reference)
+        previous = load_case(reference, projection=True)
         if previous.get("case") != item["name"] or previous.get("rank") != rank:
             raise ValueError("Saved case/rank differs from requested case/rank")
         case = core.normalize_case(config.get("defaults", {}), item, base, capture_purpose="host_stack_diagnostic")
@@ -162,12 +185,21 @@ def analyze_case(item, config, base, rank, reference, round_ids=(), progress=pri
                       saved_case_file=reference["path"], rounds=selected,
                       saved_round_count=len(rounds), selected_round_count=len(selected),
                       suggested_round_id=previous.get("suggested_round_id"))
+        if "stream_range" in reference:
+            result["saved_case_reference"] = {key: reference[key] for key in
+                ("path", "stream_range", "case_name", "rank", "source_sha256", "source_stamp")}
+        del names, rounds, case
         fresh = export_device_catalog(capture, selected)
         clock = previous.get("trace") or {}
         result["trace"] = clock
         result["device_task_links"] = fresh
+        catalog_ready = True
         if clock.get("status") == "ALIGNED_X_EVENTS" and clock.get("sha256") and clock.get("clock_offset_ns") is not None:
             before[trace] = stamp(trace)
+            # The parsed capture is enough for exception fallback. Do not keep
+            # an entire redundant CSV-only catalog while collecting the trace.
+            result.pop("device_task_links")
+            fresh = None
             progress("Trace pass 1/1: restoring explicit engine fields and process/thread metadata")
             host = collect_host_events(core, trace, int(clock["clock_offset_ns"]), clock["sha256"], progress,
                                        retain_device_events=True, device_trace_metadata=clock)
@@ -178,6 +210,9 @@ def analyze_case(item, config, base, rank, reference, round_ids=(), progress=pri
                                           trace_meta=clock, offset=int(clock["clock_offset_ns"]))
             fresh["device_event_scan"] = host.get("device_event_scan", {})
             result["host_scan"] = {key: value for key, value in host.items() if key not in ("events", "trace_device_events")}
+            # export_device_catalog owns copies of its retained observations;
+            # the original scan's task/Host lists are no longer needed.
+            host = None
             host_reusable = previous.get("status") != "ERROR"
             result["host_events"] = previous.get("host_events", []) if host_reusable else []
             if not host_reusable:
@@ -190,19 +225,31 @@ def analyze_case(item, config, base, rank, reference, round_ids=(), progress=pri
             result["rounds"] = device_rounds(selected)
             result["status"] = "CSV_ONLY_CLOCK_UNALIGNED"
             result["error"] = "Original trace clock not aligned; CSV evidence retained without Host attribution"
+        # Retained proof and selected rounds now belong to result. Old task
+        # catalogs, unused source observations and unselected rounds do not.
+        previous = fresh = selected = None
         if any(stamp(path) != info for path, info in before.items()):
             raise ValueError("A source input changed during engine export")
         progress("Classifying native engine evidence and unioning recorded task intervals")
         result["device_engines"] = build_engine_summary(result)
+        capture = None
     except Exception as error:
-        result.update(status="ERROR", error=type(error).__name__ + ": " + str(error))
+        message = type(error).__name__ + ": " + str(error)
+        # Source-parse tracebacks can retain large temporary decoder/scan trees
+        # until after fallback. Only the diagnostic message is exported.
+        error.__traceback__ = None
+        previous = host = fresh = selected = rounds = None
+        result.update(status="ERROR", error=message)
         # A failed SHA/clock check must not expose inherited Host attribution.
         result.pop("host_events", None)
         result["rounds"] = device_rounds(result.get("rounds", []))
         result["trace"] = {"status": "REJECTED_REUSE", "original_status": (result.get("trace") or {}).get("status")}
-        if "device_task_links" in result:
+        result.pop("device_task_links", None)
+        result.pop("device_engines", None)
+        if catalog_ready:
             result["device_task_links"] = export_device_catalog(capture, result.get("rounds", []))
             result["device_engines"] = build_engine_summary(result)
+        capture = None
     return result
 
 
@@ -319,34 +366,33 @@ def write_tables(entries, out, rank, progress=None):
     return paths
 
 
-def worker(index, item, config, base, rank, reference, round_ids):
+def worker(index, item, config, base, rank, reference, round_ids, out):
     with redirect_stdout(core._CaseProgressStream(sys.stdout, item["name"] + " / " + rank)):
-        return index, analyze_case(item, config, base, rank, reference, round_ids, lambda message: print(message, flush=True))
+        progress = lambda message: print(message, flush=True)
+        entry = analyze_case(item, config, base, rank, reference, round_ids, progress)
+        metadata = save_case(entry, index, out, rank, write_tables, progress)
+        del entry
+        return index, metadata
 
 
-def run_cases(items, config, base, rank, saved, round_ids, workers):
+def run_cases(items, config, base, rank, saved, round_ids, workers, out):
     if workers == 1:
         for index, item in enumerate(items):
-            yield worker(index, item, config, base, rank, saved[item["name"]], round_ids)
+            yield worker(index, item, config, base, rank, saved[item["name"]], round_ids, out)
         return
     with ProcessPoolExecutor(max_workers=workers, mp_context=multiprocessing.get_context("spawn")) as pool:
-        pending = {pool.submit(worker, index, item, config, base, rank, saved[item["name"]], round_ids): (index, item)
+        pending = {pool.submit(worker, index, item, config, base, rank, saved[item["name"]], round_ids, out): (index, item)
                    for index, item in enumerate(items)}
         for future in as_completed(pending):
             index, item = pending.pop(future)
             try:
-                yield future.result()
+                outcome = future.result()
             except Exception as error:
-                yield index, {"case": item["name"], "rank": rank, "status": "ERROR", "error": type(error).__name__+": "+str(error)}
-
-
-class CaseFiles:
-    def __init__(self, paths):
-        self.paths = paths
-
-    def __iter__(self):
-        for path in self.paths:
-            yield read_json(path)
+                entry = {"case": item["name"], "rank": rank, "status": "ERROR", "error": type(error).__name__+": "+str(error)}
+                outcome = index, save_case(entry, index, out, rank, write_tables)
+                del entry
+            yield outcome
+            del outcome, future
 
 
 def main(argv=None):
@@ -376,7 +422,8 @@ def main(argv=None):
         if args.expected_cases is not None and len(selected) != args.expected_cases:
             raise ValueError("Selected case count differs from --expected-cases")
         print("Reading saved case index (no trace scan)", flush=True)
-        saved, source_files = saved_cases(source, args.rank)
+        saved, source_files = saved_cases(source, args.rank, {item["name"] for item in selected},
+                                          lambda message: print(message, flush=True))
         missing = {item["name"] for item in selected}-set(saved)
         if missing:
             raise ValueError("No saved matching case: " + ", ".join(sorted(missing)))
@@ -402,22 +449,11 @@ def main(argv=None):
     except (OSError, ValueError, UnicodeError, KeyError, TypeError) as error:
         parser.error(str(error))
     core._io_path(out).mkdir(parents=True, exist_ok=True)
-    folder = out / (stem + "_cases")
-    core._io_path(folder).mkdir(parents=True, exist_ok=True)
     workers = core._cli_case_workers(args.workers, len(selected), "device engine case (fixed " + args.rank + ")")
     completed, summaries = {}, {}
-    for index, entry in run_cases(selected, config, manifest.parent, args.rank, saved, args.round_ids, workers):
-        path = folder / ("case-" + str(index+1).zfill(6) + ".json")
-        core.atomic_json(core._io_path(path), wire(entry))
-        completed[index] = path
-        engines = entry.get("device_engines") or {}
-        summaries[index] = {key: entry.get(key) for key in ("case", "rank", "bs", "S", "status", "error", "trace_passes", "selected_round_count")}
-        summaries[index].update(case_file=str(path.relative_to(out)), task_count=engines.get("task_count"),
-                                classification_counts=engines.get("classification_counts"),
-                                physical_task_counts=engines.get("physical_task_counts"),
-                                diagnostic_count=len(engines.get("diagnostics") or []),
-                                diagnostic_counts=dict(Counter(row.get("status", "UNKNOWN") for row in engines.get("diagnostics") or [])),
-                                source_reuse=(entry.get("device_task_links") or {}).get("source_reuse"))
+    for index, metadata in run_cases(selected, config, manifest.parent, args.rank, saved, args.round_ids, workers, out):
+        completed[index] = metadata
+        summaries[index] = metadata["summary"]
         core.atomic_json(core._io_path(out/(stem+"_summary.json")), {
             "schema": SCHEMA, "export_version": VERSION, "rank": args.rank,
             "manifest_sha256": hashlib.sha256(core._io_path(manifest).read_bytes()).hexdigest(),
@@ -429,11 +465,12 @@ def main(argv=None):
                 "No observed AICPU records does not establish zero AICPU usage.",
                 "Communication envelopes and mixed-core records are not added to physical-core task time.",
                 "Only unchanged SHA-verified source proof is reused. No sampling or model execution."]})
-        print(f"[{len(completed)}/{len(selected)}] {entry['case']} {entry['status']}; types={engines.get('classification_counts', {})}", flush=True)
-        del entry
-    print("Writing task, round, HC/U phase and status CSVs (all retained tasks)", flush=True)
-    paths = write_tables(CaseFiles([completed[key] for key in sorted(completed)]), out, args.rank,
-                         lambda message: print(message, flush=True))
+        summary = summaries[index]
+        print(f"[{len(completed)}/{len(selected)}] {summary['case']} {summary['status']}; types={summary.get('classification_counts') or {}}", flush=True)
+        del metadata
+    print("Merging task, round, HC/U phase and status CSV parts (no case JSON reload)", flush=True)
+    paths = merge_case_csvs((completed[key] for key in sorted(completed)), out, args.rank,
+                            lambda message: print(message, flush=True))
     for path in paths:
         print(str(path), flush=True)
     print("Summary: " + str(out/(stem+"_summary.json")), flush=True)
