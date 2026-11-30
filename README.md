@@ -435,6 +435,18 @@ python -X utf8 -B -u .\tools\u_device_engine_probe.py .\profile_ep128_cases.11.1
 
 时间口径遵循[官方 Task Type / Task Duration 定义](https://www.hiascend.com/doc_center/source/en/CANNCommunityEdition/900/devaids/Profiling/atlasprofiling_16_0067.html)：任务区间包含调度/执行/响应，**不是纯核计算 busy 或利用率**；多 stream 使用区间并集，并集之间仍可能重叠，不能把各引擎时间简单相加当整轮耗时或潜在收益。[`aicpu_*.csv` 官方说明](https://www.hiascend.com/document/detail/en/canncommercial/850/devaids/profiling/atlasprofiling_16_0071.html)中的详细汇总不提供 timeline，且仅覆盖数据预处理上报；本工具不会用它的 `Timestamp + Total_time` 伪造全量 AICPU 泳道。此命令导出数据表及 JSON，暂不改变原 Excel 绘图行为。
 
+**只复制 BS2-S7 / dp4 / hc-26 的一个小包**：已经导出引擎结果后，在仓库目录运行：
+
+```powershell
+python -X utf8 -B .\tools\u_device_engine_share.py
+```
+
+默认只检查当前目录下一层结果目录的小型引擎 summary，选择最新 `READY` 且声明确为 BS2/S7、dp4 的结果，严格提取 `hc-26`；缺轮次会明确失败，不换成中位轮或其它 case。也可显式传已生成目录，如 `python -X utf8 -B .\tools\u_device_engine_share.py .\u_bs2s7_dp4`。工具只读取现有结果 JSON，不读取原始 CSV/trace、不重新测量、不采样。
+
+终端只输出一整行 ASCII JSON 压缩包，末尾 `"end":true`；复制这一整行即可。包内保留该轮 CPU 主线、已记录子函数及父链、HC/U 边界、NPU 原始完整任务区间（含零时长、UNKNOWN、控制和跨边界上下文），以及已经记录的来源与类型元数据。按事件引用和可逆字典去除重复表示，纳秒用精确整数差值压缩，再做 gzip/Base64；不使用 TopN、时间裁剪或按预算删任务。Direct 模式未重建的下发因果链继续保持未重建，不补成实线。
+
+整包最多 60 KiB，带原数据/压缩数据哈希与完整结束标记，避免再次贴出被截断的 CSV。如果完整选中证据仍无法装入单包，会明确报实际大小并保留本地完整选轮 JSON，不输出截断包或默分多片。结果目录的 `single_round_share` 内还保存完整选轮 JSON、同一文本包和清单；原始结果不变。
+
 **已经完成完整导出，只需给PPT提供12个case的代表轮证据时**，运行下面的轻量分享工具。它只读现有`u_swimlane_dp4.json`，不重扫CSV/trace、不重新采样；每个case选原建议轮（优先已有来源解析的轮），保存完整HC/U边界、五条Host线、该轮全部已记录子调用和来源引用闭包。新工具还保留 `device_task_links` 中已绑定到所选轮的全部任务、内部任务与逐任务来源，包括由该轮 Host 下发、但在其返回或周期结束后才执行的任务；按已有关系选取，不重新靠时间猜归属。缩小体积依靠选轮、过滤其他轮事件及去除重复字段，不按字节预算删函数/父链或裁剪所选区间；原目录规模、未选任务数及歧义上下文另有记录。错误case也保留原时钟诊断及设备侧一轮，Host保持未知；不把`PARTIAL`提升为已确认。
 
 ```powershell
