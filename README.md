@@ -406,6 +406,10 @@ python -X utf8 -B -u .\tools\u_device_engine_probe.py .\profile_ep128_cases.11.1
 
 该工具核对原 CSV SHA256、原 case/rank/BS/S，再用原已校验的时钟偏移与 trace SHA256 **每个对齐 case 只扫描一次 trace**，补齐原始 `Task Type`、`Accelerator Core`、engine 字段与晚到的 process/thread 名称。不会重新做四遍时钟/来源解析；只有任务身份、原来源时钟及 trace SHA256 一致的下发证据才复用。新发现但旧导出没有来源的任务明确无来源，不靠时间邻近补线。未对齐的 case 仍导出 CSV 原生类型及设备轮次，Host/来源留空；退出码 1 表示存在失败或 CSV-only case，其他成功 case 的结果会保留。
 
+`20261130.2.stream_selected_case` 修复旧整包 JSON 在 `Reading saved case index` 阶段的 `MemoryError`：不再用 `json.load()` 一次解码全部 case。现在以有界块顺序验证原 JSON，仅索引顶层 case/rank 和精确字节范围，再定位读取 `--case` 选中的 case；旧单 case checkpoint 同样采用分块读取。有完整小状态表的 checkpoint 目录还可提前定位目标文件；状态表仅是定位提示，文件内身份、原 CSV/trace SHA256 仍须核对。索引期间会显示读取 MiB 进度，并扫描至文件末尾检查截断、重复身份与非法 JSON；它仍需顺序读取旧整包，未选中的大字段不会构造成对象或整体 Unicode 字符串。
+
+分析只读取后续真正使用的旧字段，跳过旧的重复锚点树及已由原 trace 重建的旧设备观察副本；复用的下发链接、来源事件、父链、任务关系、原始新任务与选中轮次完整保留。新结果在 worker 内直接保存 JSON 和五份 CSV 分片，只把小路径/状态信息返回主进程；时间戳转换不复制整棵树，最终 CSV 按原 case 顺序逐块合并，不再重新读回完整结果 JSON。`u_device_engines_dp4_case_csv/case-*` 是本地完整 CSV 分片，完整 case JSON 位置不变。这些修改减少无关 case、重复树及序列化的额外内存；所选 case 的必要任务/来源数据仍会占用内存，不把索引的有界内存描述为整个分析恒定内存。无需重采样或删除旧 JSON。
+
 输出文件（均保留内网，不生成 ZIP / Base64）：
 
 - `u_device_engines_dp4_tasks.csv`：所有原任务起止、时长、设备/stream/task 标识、原始分类证据、物理引擎/活动类型/记录视图；不能把 `Task Type=KERNEL` 或算子名含 `Aicpu` 当成物理核类型。
