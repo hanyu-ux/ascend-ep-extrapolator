@@ -388,7 +388,19 @@ Host主线共五条：`propose`、前处理/DP聚合范围、Runner `prepare_inp
 
 为避免每完成一个 case 就重写此前全部大 JSON，新版将每个已完成 case 单独保存为 `u_swimlane_dp4_cases/case-000001.json` 等，并更新小型 `u_swimlane_dp4_progress.json`。全部 case 处理结束后，按原清单顺序流式合并成兼容的 `u_swimlane_dp4.json`，状态表及任务 CSV 逐 case 写出。生成过程会打印来源扫描、任务关联数量、case 保存、JSON 合并和 CSV 写出进度。中断时已完成的 case 文件保留；此版本不会自动跳过上次运行的 case。整体耗时仍取决于原 trace 大小、任务数、磁盘和并行度，不把局部合成基准的倍数当作整套脚本的加速承诺。
 
-**补导出实际 AICPU / AICore / Vector / 混合核任务（Windows，无需重采样）**：使用 `tools/u_device_engine_probe.py`，第一个参数仍是原 cases 清单，`--from-swimlane-dir` 指向与这些 CSV/trace 匹配的旧泳道输出目录。优先读取已完成 case 的独立 checkpoint，也兼容只有完整 `u_swimlane_dp4.json` 的旧目录；不要传剪裁后的分享包或 ZIP。下面先核对 BS2-S7 的原 `hc-26` 轮：
+**导出实际 AICPU / AICore / Vector / 混合核任务（Windows，无需重采样）**：使用 `tools/u_device_engine_probe.py`，第一个参数是原 cases 清单。只需要原生设备任务及 HC/U 定位时，推荐 `20261130.3.direct_captures` 的 `--from-captures`：直接从所选 case/rank 的原 CSV 和 trace 离线计算，无需旧泳道 JSON 或旧状态表。下面只处理 BS2-S7、dp4 的全部已保存轮次：
+
+```powershell
+$engOut = ".\u_device_engines_bs2_s7_dp4_" + (Get-Date -Format "yyyyMMdd_HHmmss")
+python -X utf8 -B -u .\tools\u_device_engine_probe.py .\profile_ep128_cases.11.19.json --from-captures --rank dp4 --case bs2-s7 --expected-cases 1 --expected-bs 2 --expected-s 7 --workers 1 --out $engOut
+Import-Csv -LiteralPath (Join-Path $engOut "u_device_engines_dp4_status.csv") | Format-Table case,rank,status,physical_AICPU_tasks,physical_AICORE_tasks,UNKNOWN,CONFLICT -AutoSize
+```
+
+直接模式会在读取采样前打印归一化清单声明并校验 `--expected-bs/--expected-s`；case 名字本身不证明 BS/S。显式路径/trace DP rank 标识须与 dp4 一致，硬件 Device ID 不用作 DP rank。读取一次 kernel CSV，保留全部原任务；trace 扫描两遍，第一遍验证原生时钟锚点，第二遍保留引擎字段、Host scope、process/thread 元数据及 trace-only 任务。HC/U 坐标沿用现有计算核心，`trim_rounds=0` 不裁原轮次，`--round hc-26` 仅筛轮次账本、不裁设备任务目录。实际业务请求数没有被采样导出时保持 `actual_bs_status=NOT_EXPORTED`，不从 padding 后的图 M 反推 BS。
+
+直接模式不重建原 CPU/API→设备的因果链：原生 ID 和已配对 Host 时间线保留，`source_reuse.status=DIRECT_CAPTURE_NOT_REQUESTED`，不能把时间重叠当下发证明。完整设备任务/引擎及 HC/U 时间交集照常输出；需要核对旧因果链时保留旧存档独立审计。时钟失败保留 CSV 设备证据，Host 关联留空。没有模型运行、压测、设备包安装或新采样。
+
+**需要复用已成功导出的旧下发来源时**，可选择 `--from-swimlane-dir`，与 `--from-captures` 互斥。它须指向与原 CSV/trace 匹配的旧泳道输出目录；优先读取已完成 case 的独立 checkpoint，也兼容完整 `u_swimlane_dp4.json`。不要传剪裁后的分享包或 ZIP。旧状态表的目标记录若为 `ERROR` 且 BS/S 为空，会在索引任何大 JSON 前明确拒绝；这类记录不是有效的可复用基线。下面先核对 BS2-S7 的原 `hc-26` 轮：
 
 ```powershell
 $saved = ".\u_swimlane_all12_dp4" # 替换为你已完成的完整泳道输出目录
@@ -404,7 +416,7 @@ $engOut = ".\u_device_engines_all12_dp4_" + (Get-Date -Format "yyyyMMdd_HHmmss")
 python -X utf8 -B -u .\tools\u_device_engine_probe.py .\profile_ep128_cases.11.19.json --from-swimlane-dir $saved --rank dp4 --expected-cases 12 --workers 4 --out $engOut
 ```
 
-该工具核对原 CSV SHA256、原 case/rank/BS/S，再用原已校验的时钟偏移与 trace SHA256 **每个对齐 case 只扫描一次 trace**，补齐原始 `Task Type`、`Accelerator Core`、engine 字段与晚到的 process/thread 名称。不会重新做四遍时钟/来源解析；只有任务身份、原来源时钟及 trace SHA256 一致的下发证据才复用。新发现但旧导出没有来源的任务明确无来源，不靠时间邻近补线。未对齐的 case 仍导出 CSV 原生类型及设备轮次，Host/来源留空；退出码 1 表示存在失败或 CSV-only case，其他成功 case 的结果会保留。
+旧结果复用模式核对原 CSV SHA256、原 case/rank/BS/S，再用原已校验的时钟偏移与 trace SHA256 **每个对齐 case 只扫描一次 trace**，补齐原始 `Task Type`、`Accelerator Core`、engine 字段与晚到的 process/thread 名称。不会重新做四遍时钟/来源解析；只有任务身份、原来源时钟及 trace SHA256 一致的下发证据才复用。新发现但旧导出没有来源的任务明确无来源，不靠时间邻近补线。两种模式的退出码 1 均表示存在失败或 CSV-only case，其他成功 case 的结果会保留。旧结果声明不匹配时错误会列出双方 BS/S 值、类型及 checkpoint 路径，不再只给一个笼统的不匹配信息。
 
 `20261130.2.stream_selected_case` 修复旧整包 JSON 在 `Reading saved case index` 阶段的 `MemoryError`：不再用 `json.load()` 一次解码全部 case。现在以有界块顺序验证原 JSON，仅索引顶层 case/rank 和精确字节范围，再定位读取 `--case` 选中的 case；旧单 case checkpoint 同样采用分块读取。有完整小状态表的 checkpoint 目录还可提前定位目标文件；状态表仅是定位提示，文件内身份、原 CSV/trace SHA256 仍须核对。索引期间会显示读取 MiB 进度，并扫描至文件末尾检查截断、重复身份与非法 JSON；它仍需顺序读取旧整包，未选中的大字段不会构造成对象或整体 Unicode 字符串。
 
