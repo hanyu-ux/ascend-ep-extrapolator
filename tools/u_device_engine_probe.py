@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """Recover explicit AICPU/AICore evidence from existing fixed-rank captures.
 
-Reuse saved swimlane rounds and submission proof. Read the kernel CSV once and
-the trace once per aligned case; do not repeat clock/source resolution, launch
-a model, require accelerator packages, or collect a new sample. Unknown engine
-types and clock failures remain explicit. Python 3.10+, standard library only.
+Read original CSV/trace directly, or reuse saved swimlane rounds and submission
+proof. No model, benchmark, accelerator package or new sample is required.
+Direct mode checks the trace clock then reads its native device metadata;
+saved mode verifies hashes and reuses its aligned clock. Unknown engine types
+and clock failures remain explicit. Python 3.10+, standard library only.
 """
 
 import argparse
@@ -26,7 +27,7 @@ from ep128_swimlane_links import export_device_catalog
 from ep128_swimlane_trace import collect_host_events
 
 
-VERSION = "20261130.2.stream_selected_case"
+VERSION = "20261130.3.direct_captures"
 SCHEMA = "u_device_engine_export_v1"
 _TASK_IDENTITY = ("source_kind", "csv_row_index", "trace_event_index", "name", "op_type",
                   "start_ns", "end_ns", "device_id", "stream_id", "task_id", "model_id",
@@ -46,7 +47,18 @@ def saved_cases(source, rank, names=None, progress=None):
     """Index identities without materializing any saved case/proof tree."""
     source = core._source_path(source)
     index_paths = None
+    status_rows = None
     if core._io_path(source).is_dir():
+        status_path = source / ("u_swimlane_" + rank + "_status.csv")
+        if names is not None and core._io_path(status_path).is_file():
+            with core._io_path(status_path).open(encoding="utf-8-sig", newline="") as stream:
+                status_rows = list(csv.DictReader(stream))
+            for row in status_rows:
+                if row.get("case") in names and row.get("rank") == rank and row.get("status") == "ERROR" and (
+                        row.get("bs") in (None, "") or row.get("S") in (None, "")):
+                    raise ValueError("Saved case " + row["case"] + " / " + rank +
+                        " is ERROR and has no BS/S metadata. It cannot supply verified saved rounds. "
+                        "Use --from-captures to read original CSV/trace offline; saved error=" + str(row.get("error", ""))[:300])
         progress_file = source / ("u_swimlane_" + rank + "_progress.json")
         if core._io_path(progress_file).is_file():
             paths = []
@@ -60,10 +72,8 @@ def saved_cases(source, rank, names=None, progress=None):
                 raise ValueError("No completed case checkpoints in saved output")
             # A complete status table is a small ordered hint, not proof. The
             # selected checkpoint's own case/rank is always verified below.
-            status = source / ("u_swimlane_" + rank + "_status.csv")
-            if names is not None and core._io_path(status).is_file():
-                with core._io_path(status).open(encoding="utf-8-sig", newline="") as stream:
-                    rows = list(csv.DictReader(stream))
+            if status_rows is not None:
+                rows = status_rows
                 keys = [row.get("case") for row in rows]
                 if (len(rows) == len(paths) and len(set(keys)) == len(keys)
                         and all(isinstance(key, str) and key for key in keys)
@@ -165,7 +175,12 @@ def analyze_case(item, config, base, rank, reference, round_ids=(), progress=pri
         case = core.normalize_case(config.get("defaults", {}), item, base, capture_purpose="host_stack_diagnostic")
         result.update(bs=case["bs"], S=case["draft_tokens"])
         if previous.get("bs") != case["bs"] or previous.get("S") != case["draft_tokens"]:
-            raise ValueError("Saved BS/S differs from cases JSON")
+            def shown(value):
+                text = repr(value)[:100] if value is None or type(value) in (str, int, float, bool) else "<non-scalar>"
+                return text + " (" + type(value).__name__ + ")"
+            raise ValueError("Saved BS/S differs from cases JSON: saved bs=" + shown(previous.get("bs")) +
+                ", S=" + shown(previous.get("S")) + "; normalized cases bs=" + shown(case["bs"]) +
+                ", S=" + shown(case["draft_tokens"]) + "; checkpoint=" + str(reference["path"]))
         kernel = core._source_path(core._fixed_overlap_input(case, rank, base))
         trace = core._source_path(core._case_trace_path(case, rank, base) or kernel.parent / "trace_view.json")
         before = {kernel: stamp(kernel)}
@@ -254,6 +269,11 @@ def analyze_case(item, config, base, rank, reference, round_ids=(), progress=pri
         result["device_engines"] = build_engine_summary(result)
     capture = None
     return result
+
+
+def analyze_capture_case(item, config, base, rank, round_ids=(), expected_bs=None, expected_s=None, progress=print):
+    from ep128_device_engine_capture import analyze_capture_case as direct_capture
+    return direct_capture(item, config, base, rank, round_ids, expected_bs, expected_s, progress)
 
 
 def union(intervals):
@@ -372,7 +392,11 @@ def write_tables(entries, out, rank, progress=None):
 def worker(index, item, config, base, rank, reference, round_ids, out):
     with redirect_stdout(core._CaseProgressStream(sys.stdout, item["name"] + " / " + rank)):
         progress = lambda message: print(message, flush=True)
-        entry = analyze_case(item, config, base, rank, reference, round_ids, progress)
+        if reference.get("mode") == "captures":
+            entry = analyze_capture_case(item, config, base, rank, round_ids=round_ids,
+                expected_bs=reference.get("expected_bs"), expected_s=reference.get("expected_s"), progress=progress)
+        else:
+            entry = analyze_case(item, config, base, rank, reference, round_ids, progress)
         metadata = save_case(entry, index, out, rank, write_tables, progress)
         del entry
         return index, metadata
@@ -401,17 +425,24 @@ def run_cases(items, config, base, rank, saved, round_ids, workers, out):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("cases", type=Path, help="Existing schema_version=2 cases JSON, not trace_view.json")
-    parser.add_argument("--from-swimlane-dir", type=Path, required=True, help="Matching saved swimlane output directory or full JSON")
+    inputs = parser.add_mutually_exclusive_group(required=True)
+    inputs.add_argument("--from-swimlane-dir", type=Path, help="Matching saved swimlane output directory or full JSON")
+    inputs.add_argument("--from-captures", action="store_true", help="Read original case CSV/trace offline; no old swimlane JSON is opened")
     parser.add_argument("--rank", default="dp4")
     parser.add_argument("--case", dest="names", action="append")
     parser.add_argument("--round", dest="round_ids", action="append", default=[], help="Optional original round ID, e.g. hc-26; tasks are never pruned")
     parser.add_argument("--expected-cases", type=core._cli_positive_workers)
+    parser.add_argument("--expected-bs", type=core._cli_positive_workers, help="Verify the selected case's declared BS before capture I/O")
+    parser.add_argument("--expected-s", type=int, help="Verify the selected case's declared S before capture I/O")
     parser.add_argument("--workers", type=core._cli_positive_workers, default=4)
     parser.add_argument("--out", type=Path, default=Path("u_device_engines_dp4"))
     args = parser.parse_args(argv)
+    if args.expected_s is not None and args.expected_s < 0:
+        parser.error("--expected-s must be nonnegative")
     if not args.rank or any(c not in "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_.-" for c in args.rank):
         parser.error("--rank must be a simple rank identifier")
-    manifest, source, out = map(core._source_path, (args.cases, args.from_swimlane_dir, args.out))
+    manifest, out = map(core._source_path, (args.cases, args.out))
+    source = core._source_path(args.from_swimlane_dir) if args.from_swimlane_dir is not None else None
     try:
         config = read_json(manifest)
         if not isinstance(config, dict) or config.get("schema_version") != core.SCHEMA_VERSION or not isinstance(config.get("cases"), list):
@@ -424,16 +455,38 @@ def main(argv=None):
         selected = [item for item in config["cases"] if not args.names or item["name"] in args.names]
         if args.expected_cases is not None and len(selected) != args.expected_cases:
             raise ValueError("Selected case count differs from --expected-cases")
-        print("Reading saved case index (no trace scan)", flush=True)
-        saved, source_files = saved_cases(source, args.rank, {item["name"] for item in selected},
-                                          lambda message: print(message, flush=True))
-        missing = {item["name"] for item in selected}-set(saved)
-        if missing:
-            raise ValueError("No saved matching case: " + ", ".join(sorted(missing)))
+        if args.from_captures or args.expected_bs is not None or args.expected_s is not None:
+            for item in selected:
+                declared = core.normalize_case(config.get("defaults", {}), item, manifest.parent,
+                                               capture_purpose="host_stack_diagnostic")
+                print(f"Selected declaration: {item['name']} / {args.rank}; BS={declared['bs']}; S={declared['draft_tokens']}", flush=True)
+                if ((args.expected_bs is not None and declared["bs"] != args.expected_bs)
+                        or (args.expected_s is not None and declared["draft_tokens"] != args.expected_s)):
+                    raise ValueError(f"Case declaration differs from requested BS/S: {item['name']}; "
+                        f"cases BS={declared['bs']}, S={declared['draft_tokens']}; "
+                        f"requested BS={args.expected_bs}, S={args.expected_s}; manifest={manifest}")
+        if args.from_captures:
+            print("Direct offline CSV/trace mode; old swimlane JSON is not opened", flush=True)
+            saved = {item["name"]: {"mode": "captures", "expected_bs": args.expected_bs,
+                     "expected_s": args.expected_s} for item in selected}
+            source_files = []
+        else:
+            print("Reading saved case index (no trace scan)", flush=True)
+            saved, source_files = saved_cases(source, args.rank, {item["name"] for item in selected},
+                                              lambda message: print(message, flush=True))
+            missing = {item["name"] for item in selected}-set(saved)
+            if missing:
+                raise ValueError("No saved matching case: " + ", ".join(sorted(missing)))
         protected = {manifest, *source_files}
+        for field in ("sample_model", "target_model", "communication_reference"):
+            if isinstance(config.get(field), str):
+                path = Path(config[field]).expanduser()
+                protected.add(core._source_path(path if path.is_absolute() else manifest.parent/path))
         for item in config["cases"]:
             case = {**config.get("defaults", {}), **item}
             for input_row in case.get("inputs") or []:
+                if not isinstance(input_row, dict):
+                    continue
                 for key in ("path", "trace_path"):
                     raw = input_row.get(key)
                     if raw:
@@ -461,7 +514,8 @@ def main(argv=None):
             "schema": SCHEMA, "export_version": VERSION, "rank": args.rank,
             "manifest_sha256": hashlib.sha256(core._io_path(manifest).read_bytes()).hexdigest(),
             "planned_cases": len(selected), "completed_cases": len(completed),
-            "execution": {"workers": workers, "parallelism": "case", "trace_passes_per_aligned_case": 1},
+            "input_mode": "DIRECT_CAPTURE" if args.from_captures else "SAVED_SWIMLANE",
+            "execution": {"workers": workers, "parallelism": "case", "trace_passes_per_aligned_case": 2 if args.from_captures else 1},
             "cases": [summaries[key] for key in sorted(summaries)],
             "limitations": ["Native engine types only; no operator-name inference.",
                 "Observed task interval union is not hardware busy time or utilization.",
