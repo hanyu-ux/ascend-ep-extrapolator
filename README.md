@@ -447,6 +447,36 @@ python -X utf8 -B .\tools\u_device_engine_share.py
 
 整包最多 60 KiB，带原数据/压缩数据哈希与完整结束标记，避免再次贴出被截断的 CSV。如果完整选中证据仍无法装入单包，会明确报实际大小并保留本地完整选轮 JSON，不输出截断包或默分多片。结果目录的 `single_round_share` 内还保存完整选轮 JSON、同一文本包和清单；原始结果不变。
 
+**BS2-S7：检查所有 rank 的 Worker RPC 等待及 dp4 的 DP 供给线索**。下面的命令读取同一个已有 cases 清单中 `bs2-s7` 的全部 rank，不需要重新采样，也不依赖此前的 PowerShell 变量或完整泳道 JSON：
+
+```powershell
+python -X utf8 -B -u .\tools\u_worker_rpc_probe.py .\profile_ep128_cases.11.19.json --case bs2-s7 --target-rank dp4 --workers 4 --out .\u_worker_rpc_bs2_s7
+Import-Csv -LiteralPath .\u_worker_rpc_bs2_s7\u_worker_rpc_rank_summary.csv |
+    Format-Table rank,status,rpc_wait_count,rpc_dequeue_scope_only_count,rpc_wait_wall_ms,device_execution_covered_ms,not_covered_by_recorded_execution_ms,dp_wait_wall_ms -AutoSize
+```
+
+第一个参数是 schema_version=2 的 cases 清单，不是 `trace_view.json`。只选择这一个 case，并核对清单声明确为 BS=2/S=7；`--target-rank dp4` 指定要解释的 DP 等待对象，**不会筛掉其他 rank**。工具按清单的 `expected_ranks` 检查覆盖；若路径不能唯一表明全局 dpN，应在已有清单使用显式 `inputs[{path,rank,trace_path}]`。找不到另一台机器的 rank 不会当成它没有等待。
+
+首次运行按 rank 并行，每个 rank 读取一次 kernel CSV、流式扫描两遍原 trace：第一遍验证其本机 CSV/trace 时钟，第二遍只保留 Worker 方法、RPC 队列/阻塞等待、DP 协调及关联父链。不会再运行全量 CPU/API→设备来源解析。每个 rank 完成就写入独立 checkpoint；同一输出目录重跑时，源路径/大小/mtime、case/model 及实现指纹均未变化的非 ERROR 完成项会复用。该复用是明确的文件状态缓存，不声称重新验证了原输入内容哈希；需要强制重新离线扫描时加 `--force`。
+
+等待判定与覆盖口径：
+
+- 只认可明确的 Worker 输入 RPC 等待 scope，或已识别 RPC 队列调用内、父链可验证的阻塞调用；普通 CANN `Enqueue/Dequeue`、DP wait、输出线程等待和两个 Worker 方法之间的空隙，均不会自动算成 RPC 等待。
+- `rpc_dequeue_scope_only_count` 表示只看到了队列调用范围，未证明整段都在等消息；反序列化/复制可能也在其中。`NO_RPC_EVIDENCE` 表示现有 trace 没有足够标记，RPC 耗时及覆盖留空，**不是 0 次实际等待的证明**。`worker_call_gaps` 只保留未归因的 Host 方法间隙，不补写成 EngineCore 开销。
+- `hc_covered_ms` 是与 HC 包络的时间重合，`device_execution_covered_ms` 是与原 CSV 已确认计算/DMA 区间并集的重合；这两个是不同参照，不能相加。`outside_hc_ms`、`not_covered_by_recorded_execution_ms` 分别保留补集；补集仅是暴露候选，仍可能含未采集设备活动或其他依赖，不能直接当可回收整轮时间。
+- 比较其他 rank 到达 DP 协调的早晚，须有同一 run/group/collective 的明确逻辑身份和已验证的跨 rank 共同时间域。单个 trace 与自己 CSV 对齐、相似 epoch、本地 `hc-N` 序号或设备原生 `Batch ID` 均不建立这些证据。缺失时输出 `INSUFFICIENT_IDENTITY_OR_CLOCK_EVIDENCE`，保留各 rank 的本地 RPC、DP 和相对草稿 HC 结束的时序，不能强行指定某 rank 导致 dp4 等待。
+
+输出全部留在内网，终端只显示进度和文件路径，不打印大包：
+
+- `u_worker_rpc_rank_summary.csv`：各 rank 等待证据、与 HC/已确认设备执行的交集和补集、DP 等待以及本地 DP 入口相对草稿 HC 结束的统计。
+- `u_worker_rpc_waits.csv`、`u_worker_rpc_dequeue_scopes.csv`：确认等待与仅有队列范围的证据分别列出，保留完整原始区间、父链索引和覆盖分段。
+- `u_worker_rpc_dp_scopes.csv`、`u_worker_rpc_local_dp_round_context.csv`：DP scope/内部 wait、明确身份和本地时序；本地轮次仍不是跨 rank 全局轮次。
+- `u_worker_rpc_worker_call_gaps.csv`：未能归因的 Worker 方法间隙。
+- `ranks/dpN.json`：每个 rank 的完整已保留事件、原坐标和分析证据；`u_worker_rpc_progress.json`：中途也可查看的完成清单。
+- `u_worker_rpc_report.json`：完整汇总和可验证的跨 rank 对比；`u_worker_rpc_share.json`：不超过 40KiB 的小摘要，保留全部 rank 的统计及每 rank 最多两个候选等待例子，明确不是全历史。只需用记事本打开这个小文件，复制内容发出；不需要 ZIP 或剪贴板命令。
+
+退出码 0 表示所发现 rank 的检查完成，**不表示跨 rank 原因已证实**；RPC 标记不足仍会保留上述缺失状态。退出码 1 表示存在 rank 分析/输出失败，2 表示清单期望 rank 覆盖不全或目标 rank 缺失；成功 rank 的 checkpoint 和结果保留。
+
 **已经完成完整导出，只需给PPT提供12个case的代表轮证据时**，运行下面的轻量分享工具。它只读现有`u_swimlane_dp4.json`，不重扫CSV/trace、不重新采样；每个case选原建议轮（优先已有来源解析的轮），保存完整HC/U边界、五条Host线、该轮全部已记录子调用和来源引用闭包。新工具还保留 `device_task_links` 中已绑定到所选轮的全部任务、内部任务与逐任务来源，包括由该轮 Host 下发、但在其返回或周期结束后才执行的任务；按已有关系选取，不重新靠时间猜归属。缩小体积依靠选轮、过滤其他轮事件及去除重复字段，不按字节预算删函数/父链或裁剪所选区间；原目录规模、未选任务数及歧义上下文另有记录。错误case也保留原时钟诊断及设备侧一轮，Host保持未知；不把`PARTIAL`提升为已确认。
 
 ```powershell
