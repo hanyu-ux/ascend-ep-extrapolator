@@ -29,6 +29,9 @@ def csv_execution(capture):
     Existing classifier preserves conflicting engine fields and device IDs.
     Only merged intervals and small classification counts leave this function.
     """
+    devices = {str(t.device_id) for t in capture["tasks"] if t.device_id not in (None, "")}
+    if len(devices) > 1:
+        raise ValueError("Worker execution coverage requires one physical device partition")
     records = [{"task_key": "csv:" + str(t.row_index), "source_kind": "KERNEL_CSV",
                 "device_id": t.device_id, "task_type": t.task_type, "pmu": t.pmu,
                 "start_ns": t.start_ns, "end_ns": t.end_ns}
@@ -199,7 +202,8 @@ def analyze_capture(job, progress=print):
         error.__traceback__ = None
         result.update(status="ERROR", error=type(error).__name__ + ": " + str(error),
                       clock_status="REJECTED_INPUT", clock_evidence={"verified": False})
-        for key in ("events", "rpc_waits", "rpc_dequeue_scopes", "dp_scopes", "worker_call_gaps", "local_dp_round_context"):
+        for key in ("events", "rpc_waits", "rpc_dequeue_scopes", "dp_scopes", "worker_call_gaps",
+                    "worker_calls", "local_dp_round_context", "local_host_pairing"):
             result.pop(key, None)
         result["summary"] = {"rpc_wait_status": "ERROR", "verified_rpc_wait_count": None}
     return result

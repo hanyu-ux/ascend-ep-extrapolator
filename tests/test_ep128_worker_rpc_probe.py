@@ -105,6 +105,9 @@ class WorkerRPCProbeTests(unittest.TestCase):
         self.assertEqual(metadata['classification_counts']['CONFLICT'],1)
         self.assertEqual(metadata['compute_union_ns'],10)
         self.assertEqual(metadata['dma_union_ns'],5)
+        capture['tasks'][1].device_id='5'
+        with self.assertRaisesRegex(ValueError,'one physical device'):
+            probe.csv_execution(capture)
 
     def test_clock_inventory_is_not_itself_cross_rank_verification(self):
         clock={'status':'ALIGNED_X_EVENTS','clock_offset_ns':'423'}
