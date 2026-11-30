@@ -1,0 +1,445 @@
+#!/usr/bin/env python3
+"""Recover explicit AICPU/AICore evidence from existing fixed-rank captures.
+
+Reuse saved swimlane rounds and submission proof. Read the kernel CSV once and
+the trace once per aligned case; do not repeat clock/source resolution, launch
+a model, require accelerator packages, or collect a new sample. Unknown engine
+types and clock failures remain explicit. Python 3.10+, standard library only.
+"""
+
+import argparse
+from collections import Counter
+from concurrent.futures import ProcessPoolExecutor, as_completed
+from contextlib import ExitStack, redirect_stdout
+import csv
+import hashlib
+import json
+import multiprocessing
+from pathlib import Path
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import profile_ep128 as core
+from ep128_device_engines import build_engine_summary
+from ep128_swimlane_links import export_device_catalog
+from ep128_swimlane_trace import collect_host_events
+from tools.u_swimlane_probe import wire
+
+
+VERSION = "20261130.1.native_device_engines"
+SCHEMA = "u_device_engine_export_v1"
+_TASK_IDENTITY = ("source_kind", "csv_row_index", "trace_event_index", "name", "op_type",
+                  "start_ns", "end_ns", "device_id", "stream_id", "task_id", "model_id",
+                  "context_id", "batch_id", "subtask_id")
+
+
+def read_json(path):
+    with core._io_path(path).open(encoding="utf-8-sig") as stream:
+        return json.load(stream)
+
+
+def stamp(path):
+    info = core._io_path(path).stat()
+    return info.st_size, info.st_mtime_ns
+
+
+def saved_cases(source, rank):
+    """Prefer durable per-case files, including completed interrupted runs."""
+    source = core._source_path(source)
+    if core._io_path(source).is_dir():
+        progress = source / ("u_swimlane_" + rank + "_progress.json")
+        if core._io_path(progress).is_file():
+            paths = []
+            root = source.resolve()
+            for raw in read_json(progress).get("checkpoint_files", []):
+                path = core._source_path(source / raw)
+                if not path.is_relative_to(root):
+                    raise ValueError("Checkpoint path escapes the saved output directory")
+                paths.append(path)
+            if not paths:
+                raise ValueError("No completed case checkpoints in saved output")
+        else:
+            paths = [source / ("u_swimlane_" + rank + ".json")]
+    else:
+        paths = [source]
+    found = {}
+    for path in paths:
+        data = read_json(path)
+        entries = data.get("cases") if "cases" in data else [data]
+        if not isinstance(entries, list):
+            raise ValueError("Expected a swimlane JSON or a per-case checkpoint")
+        for entry in entries:
+            if not isinstance(entry, dict) or entry.get("rank") != rank:
+                continue
+            name = entry.get("case")
+            if not isinstance(name, str) or not name or name in found:
+                raise ValueError("Duplicate or invalid saved case identity")
+            # A per-case file is loaded in its worker, not sent across Windows
+            # process pipes as a very large proof tree. Legacy full JSON works
+            # too, but should not be preferred over existing case checkpoints.
+            found[name] = {"path": str(path), "single_case": "cases" not in data,
+                           "inline": None if "cases" not in data else entry}
+    return found, paths
+
+
+def load_case(reference):
+    return read_json(reference["path"]) if reference["single_case"] else reference["inline"]
+
+
+def identity(task):
+    return tuple(None if task.get(key) is None else str(task[key]) for key in _TASK_IDENTITY)
+
+
+def device_rounds(rounds):
+    return [{key: row[key] for key in ("round_id", "start_ns", "end_ns", "origin_ns", "duration_ns",
+             "u_ns", "regions", "u_windows", "stage_status") if key in row} for row in rounds]
+
+
+def reuse_sources(previous, fresh, round_ids):
+    """Attach unchanged proofs only to identical task keys AND native identity.
+
+    A new trace-only task has no saved source. Time containment does not fill
+    that gap. Trace/CSV ambiguity can only downgrade the original confidence.
+    """
+    old = previous.get("device_task_links") or {}
+    clock = previous.get("trace") or {}
+    if (previous.get("status") == "ERROR" or clock.get("status") != "ALIGNED_X_EVENTS"
+            or old.get("clock_alignment_status") != "ALIGNED_X_EVENTS"
+            or not old.get("trace_sha256") or old.get("trace_sha256") != fresh.get("trace_sha256")
+            or clock.get("sha256") != fresh.get("trace_sha256")):
+        fresh["source_reuse"] = {"status": "UNAVAILABLE_UNVERIFIED_SAVED_PROOF", "reused_links": 0,
+            "source_resolver_repeated": False, "reason": "Saved case/source clock or trace hash is not verified"}
+        return fresh
+    old_by_key = {task["task_key"]: task for task in old.get("device_tasks", [])}
+    new_by_key = {task["task_key"]: task for task in fresh["device_tasks"]}
+    if len(old_by_key) != len(old.get("device_tasks", [])):
+        raise ValueError("Saved task keys are ambiguous; cannot reuse source proof")
+    compatible = {key for key, task in new_by_key.items() if key in old_by_key
+                  and identity(task) == identity(old_by_key[key])
+                  and task.get("catalog_identity_status") == old_by_key[key].get("catalog_identity_status")}
+    fresh["links"] = [link for link in old.get("links", []) if link.get("task_key") in compatible]
+    fresh["task_edges"] = [edge for edge in old.get("task_edges", []) if edge.get("task_key") in compatible]
+    fresh["source_events"] = old.get("source_events", [])
+    fresh["task_round_bindings"].extend(binding for binding in old.get("task_round_bindings", [])
+        if binding.get("task_key") in compatible and binding.get("round_id") in round_ids
+        and binding.get("relation") != "DEVICE_CYCLE_OVERLAP")
+    fresh["source_reuse"] = {"status": "REUSED_UNCHANGED_PROOF" if fresh["links"] else "NO_REUSABLE_TASK_PROOF",
+        "saved_source_status": old.get("status"), "compatible_saved_tasks": len(compatible),
+        "reused_links": len(fresh["links"]), "new_or_incompatible_tasks": len(new_by_key)-len(compatible),
+        "source_resolver_repeated": False,
+        "scope": "Original saved proof only; newly recovered tasks have no invented submitter"}
+    return fresh
+
+
+def analyze_case(item, config, base, rank, reference, round_ids=(), progress=print):
+    result = {"case": item["name"], "rank": rank, "status": "ERROR", "error": None,
+              "export_version": VERSION, "rounds": [], "trace_passes": 0}
+    try:
+        previous = load_case(reference)
+        if previous.get("case") != item["name"] or previous.get("rank") != rank:
+            raise ValueError("Saved case/rank differs from requested case/rank")
+        case = core.normalize_case(config.get("defaults", {}), item, base, capture_purpose="host_stack_diagnostic")
+        result.update(bs=case["bs"], S=case["draft_tokens"])
+        if previous.get("bs") != case["bs"] or previous.get("S") != case["draft_tokens"]:
+            raise ValueError("Saved BS/S differs from cases JSON")
+        kernel = core._source_path(core._fixed_overlap_input(case, rank, base))
+        trace = core._source_path(core._case_trace_path(case, rank, base) or kernel.parent / "trace_view.json")
+        before = {kernel: stamp(kernel)}
+        progress("Reading existing CSV; verifying saved kernel SHA256")
+        capture = core.read_capture(kernel, rank)
+        if not previous.get("kernel_sha256") or capture["sha256"] != previous["kernel_sha256"]:
+            raise ValueError("Kernel SHA256 differs from saved round/source evidence; use matching captures")
+        rounds = previous.get("rounds") or []
+        names = [row["round_id"] for row in rounds]
+        if len(set(names)) != len(names) or not rounds:
+            raise ValueError("Saved HC rounds missing or ambiguous")
+        if set(round_ids)-set(names):
+            raise ValueError("Requested round is not present in this saved case")
+        selected = [row for row in rounds if not round_ids or row["round_id"] in round_ids]
+        if any(int(row["end_ns"]) <= int(row["start_ns"]) for row in selected):
+            raise ValueError("Invalid saved round interval")
+        result.update(kernel_path=str(kernel), kernel_sha256=capture["sha256"], trace_path=str(trace),
+                      saved_case_file=reference["path"], rounds=selected,
+                      saved_round_count=len(rounds), selected_round_count=len(selected),
+                      suggested_round_id=previous.get("suggested_round_id"))
+        fresh = export_device_catalog(capture, selected)
+        clock = previous.get("trace") or {}
+        result["trace"] = clock
+        result["device_task_links"] = fresh
+        if clock.get("status") == "ALIGNED_X_EVENTS" and clock.get("sha256") and clock.get("clock_offset_ns") is not None:
+            before[trace] = stamp(trace)
+            progress("Trace pass 1/1: restoring explicit engine fields and process/thread metadata")
+            host = collect_host_events(core, trace, int(clock["clock_offset_ns"]), clock["sha256"], progress,
+                                       retain_device_events=True, device_trace_metadata=clock)
+            result["trace_passes"] = 1
+            progress("Building device catalog: " + format(len(capture["tasks"]), ",") + " CSV tasks / " +
+                     format(len(host["trace_device_events"]), ",") + " retained device observations")
+            fresh = export_device_catalog(capture, selected, trace_device_events=host["trace_device_events"],
+                                          trace_meta=clock, offset=int(clock["clock_offset_ns"]))
+            fresh["device_event_scan"] = host.get("device_event_scan", {})
+            result["host_scan"] = {key: value for key, value in host.items() if key not in ("events", "trace_device_events")}
+            host_reusable = previous.get("status") != "ERROR"
+            result["host_events"] = previous.get("host_events", []) if host_reusable else []
+            if not host_reusable:
+                result["rounds"] = device_rounds(selected)
+            result["device_task_links"] = reuse_sources(previous, fresh, {row["round_id"] for row in selected})
+            result["status"] = "READY"
+        else:
+            # CSV engine labels and device cycles are still usable, but no old
+            # Host/source coordinates are trusted under a failed trace clock.
+            result["rounds"] = device_rounds(selected)
+            result["status"] = "CSV_ONLY_CLOCK_UNALIGNED"
+            result["error"] = "Original trace clock not aligned; CSV evidence retained without Host attribution"
+        if any(stamp(path) != info for path, info in before.items()):
+            raise ValueError("A source input changed during engine export")
+        progress("Classifying native engine evidence and unioning recorded task intervals")
+        result["device_engines"] = build_engine_summary(result)
+    except Exception as error:
+        result.update(status="ERROR", error=type(error).__name__ + ": " + str(error))
+        # A failed SHA/clock check must not expose inherited Host attribution.
+        result.pop("host_events", None)
+        result["rounds"] = device_rounds(result.get("rounds", []))
+        result["trace"] = {"status": "REJECTED_REUSE", "original_status": (result.get("trace") or {}).get("status")}
+        if "device_task_links" in result:
+            result["device_task_links"] = export_device_catalog(capture, result.get("rounds", []))
+            result["device_engines"] = build_engine_summary(result)
+    return result
+
+
+def union(intervals):
+    merged = []
+    for a, b in sorted(intervals):
+        if b <= a:
+            continue
+        if merged and a <= merged[-1][1]:
+            merged[-1][1] = max(b, merged[-1][1])
+        else:
+            merged.append([a, b])
+    return sum(b-a for a, b in merged)
+
+
+def phases(entry):
+    """Intersect recorded tasks with HC/U windows, never rename U as CPU work."""
+    summary = entry.get("device_engines") or {}
+    tasks = {task["task_key"]: task for task in summary.get("tasks", [])}
+    rounds = {row["round_id"]: row for row in entry.get("rounds", [])}
+    for group in summary.get("groups", []):
+        row = rounds[group["round_id"]]
+        regions = [{"phase": key, **region} for key, region in (row.get("regions") or {}).items()]
+        regions += [{"phase": "U"+str(stage["stage_number"]), **stage}
+                    for window in row.get("u_windows", []) for stage in window.get("stages", [])]
+        for region in regions:
+            left, right = int(region["start_ns"]), int(region["end_ns"])
+            intervals, keys = [], []
+            for key in group["task_keys"]:
+                task = tasks[key]
+                a, b = max(left, int(task["start_ns"])), min(right, int(task["end_ns"]))
+                if b > a:
+                    intervals.append((a, b))
+                    keys.append(key)
+            # This table is a positive interval-intersection index, not a
+            # Cartesian product of every unresolved task with every U stage.
+            # Empty rows would add millions of artificial zero measurements.
+            if not intervals:
+                continue
+            yield {"case": entry["case"], "rank": entry["rank"], "round_id": row["round_id"],
+                "device_id": group.get("device_id"), "device_partition": group.get("device_partition"),
+                "engine_classification": group["engine_classification"],
+                "physical_engine_classification": group.get("physical_engine_classification"),
+                "activity_class": group.get("activity_class"), "phase": region["phase"],
+                "record_scope": group.get("record_scope"), "physical_timing_eligible": group.get("physical_timing_eligible"),
+                "phase_start_ns": str(left), "phase_end_ns": str(right), "phase_duration_ms": (right-left)/1e6,
+                "observed_tasks": len(keys), "recorded_task_sum_ms": sum(b-a for a,b in intervals)/1e6,
+                "recorded_task_union_ms": union(intervals)/1e6,
+                "scope": "Task-interval overlap only; not core busy, utilization, CPU wait or critical-path saving"}
+
+
+def write_tables(entries, out, rank, progress=None):
+    fields = {
+        "tasks": ("case", "rank", "task_key", "name", "source_kind", "csv_row_index", "trace_event_index",
+                  "device_id", "resolved_device_id", "stream_id", "task_id", "engine_classification",
+                  "physical_engine_classification", "activity_class", "engine_status", "aggregate_eligible",
+                  "record_scope", "physical_timing_eligible", "trace_pid", "trace_tid",
+                  "start_ns", "end_ns", "duration_ns", "duration_ms", "engine_evidence_json"),
+        "rounds": ("case", "rank", "round_id", "device_id", "device_partition", "engine_classification",
+                   "physical_engine_classification", "activity_class", "task_count", "zero_duration_task_count",
+                   "record_scope", "physical_timing_eligible",
+                   "task_duration_sum_ns", "interval_union_ns", "span_ns", "task_duration_sum_ms", "recorded_task_union_ms",
+                   "round_duration_ms", "round_recorded_fraction", "scope"),
+        "phases": ("case", "rank", "round_id", "device_id", "device_partition", "engine_classification",
+                   "physical_engine_classification", "activity_class", "phase", "phase_start_ns", "phase_end_ns",
+                   "record_scope", "physical_timing_eligible",
+                   "phase_duration_ms", "observed_tasks", "recorded_task_sum_ms", "recorded_task_union_ms", "scope"),
+        "status": ("case", "rank", "bs", "S", "status", "trace_status", "trace_passes", "task_count",
+                   "AICPU", "AICORE", "AIVECTOR", "MIXED_AICORE", "COMMUNICATION", "DMA", "CONTROL", "UNKNOWN", "CONFLICT",
+                   "physical_AICPU_tasks", "physical_AICORE_tasks", "physical_AIVECTOR_tasks", "physical_MIXED_AICORE_tasks",
+                   "aicpu_observation", "source_reuse_status", "reused_source_links", "error"),
+    }
+    fields["communication_envelopes"] = fields["rounds"]
+    paths = [out / ("u_device_engines_" + rank + "_" + kind + ".csv") for kind in fields]
+    with ExitStack() as stack:
+        writers = {}
+        for (kind, columns), path in zip(fields.items(), paths):
+            stream = stack.enter_context(core.atomic_writer(core._io_path(path), encoding="utf-8-sig"))
+            writers[kind] = csv.DictWriter(stream, columns, extrasaction="ignore")
+            writers[kind].writeheader()
+        # Load each potentially large case JSON once for all five CSVs.
+        for entry in entries:
+            for kind, writer in writers.items():
+                if progress:
+                    progress(entry["case"] + ": writing " + kind + " CSV")
+                common = {"case": entry["case"], "rank": entry["rank"]}
+                summary = entry.get("device_engines") or {}
+                if kind == "tasks":
+                    for task in summary.get("tasks", []):
+                        writer.writerow({**common, **task,
+                            "duration_ms": int(task["duration_ns"])/1e6 if task.get("duration_ns") is not None else None,
+                            "engine_evidence_json": json.dumps(task.get("engine_evidence", []), ensure_ascii=True, separators=(",", ":"))})
+                elif kind in ("rounds", "communication_envelopes"):
+                    lookup = {row["round_id"]: row for row in entry.get("rounds", [])}
+                    for group in summary.get("groups" if kind == "rounds" else "communication_envelope_groups", []):
+                        duration = int(lookup[group["round_id"]]["end_ns"])-int(lookup[group["round_id"]]["start_ns"])
+                        writer.writerow({**common, **group, "round_duration_ms": duration/1e6,
+                            "task_duration_sum_ms": int(group["task_duration_sum_ns"])/1e6,
+                            "recorded_task_union_ms": int(group["interval_union_ns"])/1e6,
+                            "round_recorded_fraction": int(group["interval_union_ns"])/duration,
+                            "scope": "Union of recorded task intervals per engine/device; not utilization; engine unions are not additive"})
+                elif kind == "phases":
+                    writer.writerows(phases(entry))
+                else:
+                    counts = summary.get("classification_counts") or {}
+                    physical = summary.get("physical_task_counts") or {}
+                    reuse = (entry.get("device_task_links") or {}).get("source_reuse") or {}
+                    writer.writerow({**entry, **counts, **{"physical_"+key+"_tasks": physical.get(key) for key in
+                        ("AICPU", "AICORE", "AIVECTOR", "MIXED_AICORE")},
+                        "trace_status": (entry.get("trace") or {}).get("status"),
+                        "task_count": summary.get("task_count"),
+                        "aicpu_observation": "OBSERVED_EXPLICIT_TYPE" if counts.get("AICPU", 0) else "NOT_OBSERVED_NOT_ZERO_HARDWARE_USAGE",
+                        "source_reuse_status": reuse.get("status"), "reused_source_links": reuse.get("reused_links")})
+    return paths
+
+
+def worker(index, item, config, base, rank, reference, round_ids):
+    with redirect_stdout(core._CaseProgressStream(sys.stdout, item["name"] + " / " + rank)):
+        return index, analyze_case(item, config, base, rank, reference, round_ids, lambda message: print(message, flush=True))
+
+
+def run_cases(items, config, base, rank, saved, round_ids, workers):
+    if workers == 1:
+        for index, item in enumerate(items):
+            yield worker(index, item, config, base, rank, saved[item["name"]], round_ids)
+        return
+    with ProcessPoolExecutor(max_workers=workers, mp_context=multiprocessing.get_context("spawn")) as pool:
+        pending = {pool.submit(worker, index, item, config, base, rank, saved[item["name"]], round_ids): (index, item)
+                   for index, item in enumerate(items)}
+        for future in as_completed(pending):
+            index, item = pending.pop(future)
+            try:
+                yield future.result()
+            except Exception as error:
+                yield index, {"case": item["name"], "rank": rank, "status": "ERROR", "error": type(error).__name__+": "+str(error)}
+
+
+class CaseFiles:
+    def __init__(self, paths):
+        self.paths = paths
+
+    def __iter__(self):
+        for path in self.paths:
+            yield read_json(path)
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("cases", type=Path, help="Existing schema_version=2 cases JSON, not trace_view.json")
+    parser.add_argument("--from-swimlane-dir", type=Path, required=True, help="Matching saved swimlane output directory or full JSON")
+    parser.add_argument("--rank", default="dp4")
+    parser.add_argument("--case", dest="names", action="append")
+    parser.add_argument("--round", dest="round_ids", action="append", default=[], help="Optional original round ID, e.g. hc-26; tasks are never pruned")
+    parser.add_argument("--expected-cases", type=core._cli_positive_workers)
+    parser.add_argument("--workers", type=core._cli_positive_workers, default=4)
+    parser.add_argument("--out", type=Path, default=Path("u_device_engines_dp4"))
+    args = parser.parse_args(argv)
+    if not args.rank or any(c not in "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_.-" for c in args.rank):
+        parser.error("--rank must be a simple rank identifier")
+    manifest, source, out = map(core._source_path, (args.cases, args.from_swimlane_dir, args.out))
+    try:
+        config = read_json(manifest)
+        if not isinstance(config, dict) or config.get("schema_version") != core.SCHEMA_VERSION or not isinstance(config.get("cases"), list):
+            raise ValueError("Provide the existing schema_version=2 cases JSON")
+        names = [item.get("name") for item in config["cases"] if isinstance(item, dict)]
+        if len(names) != len(config["cases"]) or not names or any(not isinstance(n, str) or not n for n in names) or len(set(names)) != len(names):
+            raise ValueError("Cases must have unique nonempty names")
+        if args.names and (len(set(args.names)) != len(args.names) or set(args.names)-set(names)):
+            raise ValueError("--case names must be unique and present in cases JSON")
+        selected = [item for item in config["cases"] if not args.names or item["name"] in args.names]
+        if args.expected_cases is not None and len(selected) != args.expected_cases:
+            raise ValueError("Selected case count differs from --expected-cases")
+        print("Reading saved case index (no trace scan)", flush=True)
+        saved, source_files = saved_cases(source, args.rank)
+        missing = {item["name"] for item in selected}-set(saved)
+        if missing:
+            raise ValueError("No saved matching case: " + ", ".join(sorted(missing)))
+        protected = {manifest, *source_files}
+        for item in config["cases"]:
+            case = {**config.get("defaults", {}), **item}
+            for input_row in case.get("inputs") or []:
+                for key in ("path", "trace_path"):
+                    raw = input_row.get(key)
+                    if raw:
+                        path = Path(raw).expanduser()
+                        protected.add(core._source_path(path if path.is_absolute() else manifest.parent/path))
+            try:
+                kernel = core._source_path(core._fixed_overlap_input(case, args.rank, manifest.parent))
+                protected.add(kernel)
+                protected.add(core._source_path(core._case_trace_path(case, args.rank, manifest.parent) or kernel.parent/"trace_view.json"))
+            except (ValueError, KeyError, OSError, TypeError):
+                pass
+        stem = "u_device_engines_" + args.rank
+        for path in protected:
+            if path == out or (path.is_relative_to(out) and path.relative_to(out).parts[0].casefold().startswith(stem.casefold())):
+                raise ValueError("Output would overwrite a source input")
+    except (OSError, ValueError, UnicodeError, KeyError, TypeError) as error:
+        parser.error(str(error))
+    core._io_path(out).mkdir(parents=True, exist_ok=True)
+    folder = out / (stem + "_cases")
+    core._io_path(folder).mkdir(parents=True, exist_ok=True)
+    workers = core._cli_case_workers(args.workers, len(selected), "device engine case (fixed " + args.rank + ")")
+    completed, summaries = {}, {}
+    for index, entry in run_cases(selected, config, manifest.parent, args.rank, saved, args.round_ids, workers):
+        path = folder / ("case-" + str(index+1).zfill(6) + ".json")
+        core.atomic_json(core._io_path(path), wire(entry))
+        completed[index] = path
+        engines = entry.get("device_engines") or {}
+        summaries[index] = {key: entry.get(key) for key in ("case", "rank", "bs", "S", "status", "error", "trace_passes", "selected_round_count")}
+        summaries[index].update(case_file=str(path.relative_to(out)), task_count=engines.get("task_count"),
+                                classification_counts=engines.get("classification_counts"),
+                                physical_task_counts=engines.get("physical_task_counts"),
+                                diagnostic_count=len(engines.get("diagnostics") or []),
+                                diagnostic_counts=dict(Counter(row.get("status", "UNKNOWN") for row in engines.get("diagnostics") or [])),
+                                source_reuse=(entry.get("device_task_links") or {}).get("source_reuse"))
+        core.atomic_json(core._io_path(out/(stem+"_summary.json")), {
+            "schema": SCHEMA, "export_version": VERSION, "rank": args.rank,
+            "manifest_sha256": hashlib.sha256(core._io_path(manifest).read_bytes()).hexdigest(),
+            "planned_cases": len(selected), "completed_cases": len(completed),
+            "execution": {"workers": workers, "parallelism": "case", "trace_passes_per_aligned_case": 1},
+            "cases": [summaries[key] for key in sorted(summaries)],
+            "limitations": ["Native engine types only; no operator-name inference.",
+                "Observed task interval union is not hardware busy time or utilization.",
+                "No observed AICPU records does not establish zero AICPU usage.",
+                "Communication envelopes and mixed-core records are not added to physical-core task time.",
+                "Only unchanged SHA-verified source proof is reused. No sampling or model execution."]})
+        print(f"[{len(completed)}/{len(selected)}] {entry['case']} {entry['status']}; types={engines.get('classification_counts', {})}", flush=True)
+        del entry
+    print("Writing task, round, HC/U phase and status CSVs (all retained tasks)", flush=True)
+    paths = write_tables(CaseFiles([completed[key] for key in sorted(completed)]), out, args.rank,
+                         lambda message: print(message, flush=True))
+    for path in paths:
+        print(str(path), flush=True)
+    print("Summary: " + str(out/(stem+"_summary.json")), flush=True)
+    return int(any(row["status"] != "READY" for row in summaries.values()))
+
+
+if __name__ == "__main__":
+    multiprocessing.freeze_support()
+    sys.exit(main())

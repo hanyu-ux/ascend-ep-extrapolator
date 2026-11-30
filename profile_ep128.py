@@ -343,10 +343,24 @@ def _a_read_pmu(row, columns):
                 values[field] = value
     for field in invalid:
         values.pop(field, None)
-    if not values and not invalid:
+    # Native execution type is useful even when hardware counters were not
+    # collected. Keep both columns: generic Task Type=KERNEL must not erase
+    # Accelerator Core=AI_CPU, and contradictory native types stay auditable.
+    engine_fields = {"tasktype", "coretype", "coretypes", "acceleratorcore",
+                     "engine", "enginetype", "executionengine", "processortype",
+                     "processor", "devicetype", "kerneltype"}
+    hints = [{"location": "csv", "field": key,
+              "normalized_field": re.sub(r"[^a-z0-9]", "", key.lower()), "value": value}
+             for key, value in row.items() if isinstance(key, str)
+             and re.sub(r"[^a-z0-9]", "", key.lower()) in engine_fields
+             and value is not None and str(value).strip()]
+    if not values and not invalid and not hints:
         return {}
-    return _ANativePmu(metrics=values, invalid_fields=sorted(invalid),
-                      core_type=str(row.get("Accelerator Core") or row.get("Task Type") or "").strip())
+    result = _ANativePmu(metrics=values, invalid_fields=sorted(invalid),
+                         core_type=str(row.get("Accelerator Core") or row.get("Task Type") or "").strip())
+    if hints:
+        result["native_engine_hints"] = hints
+    return result
 
 
 def _a_merge_pmu(left, right):
@@ -361,8 +375,20 @@ def _a_merge_pmu(left, right):
     for field in invalid:
         metrics.pop(field, None)
     constructor = _ANativePmu if isinstance(left, _ANativePmu) and isinstance(right, _ANativePmu) else dict
-    return constructor(metrics=metrics, invalid_fields=sorted(invalid),
-                       core_type=left.get("core_type") or right.get("core_type") or "")
+    result = constructor(metrics=metrics, invalid_fields=sorted(invalid),
+                         core_type=left.get("core_type") or right.get("core_type") or "")
+    kinds = list(dict.fromkeys(str(kind) for item in (left, right)
+                              for kind in (item.get("core_types") or [item.get("core_type")]) if kind))
+    if len(kinds) > 1:
+        result["core_types"] = kinds
+    hints = []
+    for item in (left, right):
+        for hint in item.get("native_engine_hints", []):
+            if hint not in hints:
+                hints.append(hint)
+    if hints:
+        result["native_engine_hints"] = hints
+    return result
 
 
 def read_capture(path, rank):

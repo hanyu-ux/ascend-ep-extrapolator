@@ -123,6 +123,43 @@ _DEVICE_IDS = {
     "subtask_id": ("subtaskid",), "task_type": ("tasktype",),
     "connection_id": ("connectionid",), "correlation_id": ("correlationid",),
 }
+_ENGINE_HINT_FIELDS = frozenset((
+    "tasktype", "coretype", "coretypes", "acceleratorcore", "engine", "enginetype",
+    "executionengine", "processor", "processortype", "devicetype", "kerneltype",
+))
+
+
+def _native_json(value):
+    """Keep JSON metadata without lossy Decimal conversion or arbitrary repr."""
+    if value is None or type(value) in (str, bool, int):
+        return value
+    if isinstance(value, (Decimal, float)):
+        return str(value)
+    if isinstance(value, (list, tuple)):
+        return [_native_json(item) for item in value]
+    if isinstance(value, dict):
+        return {str(key): _native_json(item) for key, item in value.items()}
+    return None
+
+
+def _native_engine_hints(core, raw):
+    """Preserve declared engine fields; do not infer engines from op names."""
+    result = []
+    for location, values in (("event", raw), ("args", raw.get("args"))):
+        if not isinstance(values, dict):
+            continue
+        for name, value in values.items():
+            normalized = core.residual_arg_key(str(name))
+            if normalized in _ENGINE_HINT_FIELDS:
+                result.append({"location": location, "field": str(name),
+                               "normalized_field": normalized, "value": _native_json(value)})
+    return result
+
+
+def _device_process_evidence(core, name):
+    """Opt-in catalog validation from native process metadata, never op names."""
+    return core.residual_device_process(name) or re.sub(r"[^A-Z0-9]", "", str(name).upper()) in (
+        "AICPU", "AICORE", "AIVECTORCORE")
 
 
 def _source_ids(args, raw):
@@ -174,11 +211,21 @@ def collect_host_events(core, trace_path, offset, expected_sha256, progress=None
     if retain_device_events and (device_trace_metadata or {}).get("sha256") not in (None, expected_sha256):
         raise ValueError("Device process metadata SHA256 differs from the verified trace")
     device_candidates, device_counts, device_bad_intervals = [], Counter(), Counter()
+    metadata_events, process_metadata, thread_metadata = [], defaultdict(list), defaultdict(list)
     last = time.monotonic()
     for number, raw in enumerate(core.residual_iter_trace_events(path, stats=scan), 1):
         counts["trace_events"] += 1
         if raw.get("ph") == "M" and raw.get("name") == "process_name":
             processes[core.residual_id(raw.get("pid"))] = str(core.residual_args(raw).get("name", ""))
+        if retain_device_events and raw.get("ph") == "M" and str(raw.get("name", "")).startswith(("process_", "thread_")):
+            pid, tid = core.residual_id(raw.get("pid")), core.residual_id(raw.get("tid"))
+            item = {"event_index": number, "trace_event_index": number, "ph": "M",
+                    "name": str(raw.get("name", "")), "pid": pid, "tid": tid,
+                    "args": _native_json(raw.get("args", {}))}
+            if "ts" in raw:
+                item["ts"] = str(raw["ts"])
+            metadata_events.append(item)
+            (process_metadata[pid] if item["name"].startswith("process_") else thread_metadata[(pid, tid)]).append(item)
         if retain_device_events and raw.get("ph") == "X":
             device_counts["scanned_x_events"] += 1
             args = core.residual_args(raw)
@@ -187,7 +234,7 @@ def collect_host_events(core, trace_path, offset, expected_sha256, progress=None
             process = processes.get(pid, known_processes.get(pid))
             # Unknown processes must survive until a possible late M record.
             # The normal caller supplies the clock scan's complete names.
-            if hint or process is None or core.residual_device_process(process):
+            if hint or process is None or _device_process_evidence(core, process):
                 try:
                     start = core.a_ns(raw["ts"]) + offset
                     duration = core.a_ns(raw["dur"])
@@ -202,8 +249,14 @@ def collect_host_events(core, trace_path, offset, expected_sha256, progress=None
                                 "pid": pid, "tid": tid, "ph": "X", "ts": str(raw["ts"]), "dur": str(raw["dur"]),
                                 "start_ns": start, "end_ns": start+duration, "duration_ns": duration,
                                 "device_hint": hint, "source_ids": _source_ids(args, raw),
-                                "source_kind": "trace_device_event", "op_type": str(args.get("optype", ""))}
+                                "source_kind": "trace_device_event", "op_type": str(args.get("optype", "")),
+                                "native_engine_hints": _native_engine_hints(core, raw)}
                         for key, choices in _DEVICE_IDS.items():
+                            item[key] = next((core.residual_id(args[name]) for name in choices
+                                              if isinstance(args.get(name), (str, int, float, bool, Decimal))), None)
+                        for key, choices in (("core_type", ("coretype", "acceleratorcore")),
+                                             ("engine_type", ("enginetype", "executionengine")),
+                                             ("engine", ("engine", "processor"))):
                             item[key] = next((core.residual_id(args[name]) for name in choices
                                               if isinstance(args.get(name), (str, int, float, bool, Decimal))), None)
                         device_candidates.append(item)
@@ -256,26 +309,36 @@ def collect_host_events(core, trace_path, offset, expected_sha256, progress=None
         task_types, categories = Counter(), Counter()
         for (pid, hint, reason), count in device_bad_intervals.items():
             process = processes.get(pid, known_processes.get(pid, ""))
-            if hint or core.residual_device_process(process):
+            if hint or _device_process_evidence(core, process):
                 key = "negative_device_duration_events" if reason == "negative" else "invalid_device_timed_events"
             else:
                 key = "rejected_nondevice_invalid_intervals"
             device_counts[key] += count
         for event in device_candidates:
             process = processes.get(event["pid"], known_processes.get(event["pid"], ""))
-            verified_process = core.residual_device_process(process)
+            verified_process = _device_process_evidence(core, process)
             if not event["device_hint"] and not verified_process:
                 device_counts["nondevice_unknown_process_candidates_rejected"] += 1
                 continue
             event.update(process_name=process, device_process_verified=verified_process,
                          device_classification="NATIVE_HINT_AND_PROCESS" if event["device_hint"] and verified_process else
                                                "NATIVE_HINT" if event["device_hint"] else "TRACE_PROCESS_METADATA")
+            process_records = process_metadata.get(event["pid"], [])
+            thread_records = thread_metadata.get((event["pid"], event["tid"]), [])
+            process_names = [item["args"].get("name") for item in process_records
+                             if item["name"] == "process_name" and isinstance(item["args"], dict)]
+            thread_names = [item["args"].get("name") for item in thread_records
+                            if item["name"] == "thread_name" and isinstance(item["args"], dict)]
+            event.update(process_metadata_event_indexes=[item["event_index"] for item in process_records],
+                         thread_metadata_event_indexes=[item["event_index"] for item in thread_records],
+                         process_metadata_names=process_names, thread_metadata_names=thread_names,
+                         thread_name=str(thread_names[-1]) if thread_names else "")
             device_events.append(event)
             device_counts["retained_device_x_events"] += 1
             device_counts["zero_duration_device_events"] += int(event["duration_ns"] == 0)
             task_types[event.get("task_type") or "unspecified"] += 1
             categories[event.get("cat") or "unspecified"] += 1
-        result.update(trace_device_events=device_events, device_event_scan={
+        result.update(trace_device_events=device_events, device_trace_metadata_events=metadata_events, device_event_scan={
             "schema": "u_trace_device_event_scan_v1", "counts": dict(device_counts),
             "task_type_counts": dict(task_types), "category_counts": dict(categories),
             "supported_device_phase": "X; B/E durations are not reconstructed",

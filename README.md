@@ -388,6 +388,37 @@ Host主线共五条：`propose`、前处理/DP聚合范围、Runner `prepare_inp
 
 为避免每完成一个 case 就重写此前全部大 JSON，新版将每个已完成 case 单独保存为 `u_swimlane_dp4_cases/case-000001.json` 等，并更新小型 `u_swimlane_dp4_progress.json`。全部 case 处理结束后，按原清单顺序流式合并成兼容的 `u_swimlane_dp4.json`，状态表及任务 CSV 逐 case 写出。生成过程会打印来源扫描、任务关联数量、case 保存、JSON 合并和 CSV 写出进度。中断时已完成的 case 文件保留；此版本不会自动跳过上次运行的 case。整体耗时仍取决于原 trace 大小、任务数、磁盘和并行度，不把局部合成基准的倍数当作整套脚本的加速承诺。
 
+**补导出实际 AICPU / AICore / Vector / 混合核任务（Windows，无需重采样）**：使用 `tools/u_device_engine_probe.py`，第一个参数仍是原 cases 清单，`--from-swimlane-dir` 指向与这些 CSV/trace 匹配的旧泳道输出目录。优先读取已完成 case 的独立 checkpoint，也兼容只有完整 `u_swimlane_dp4.json` 的旧目录；不要传剪裁后的分享包或 ZIP。下面先核对 BS2-S7 的原 `hc-26` 轮：
+
+```powershell
+$saved = ".\u_swimlane_all12_dp4" # 替换为你已完成的完整泳道输出目录
+$engOut = ".\u_device_engines_bs2_s7_dp4_" + (Get-Date -Format "yyyyMMdd_HHmmss")
+python -X utf8 -B -u .\tools\u_device_engine_probe.py .\profile_ep128_cases.11.19.json --from-swimlane-dir $saved --rank dp4 --case bs2-s7 --round hc-26 --workers 1 --out $engOut
+Import-Csv -LiteralPath (Join-Path $engOut "u_device_engines_dp4_status.csv") | Format-Table case,status,AICPU,AICORE,AIVECTOR,MIXED_AICORE,UNKNOWN,CONFLICT,aicpu_observation -AutoSize
+```
+
+处理原 12 个 case 的全部已保存轮次，去掉 `--case` / `--round`，按 case 并行（不把同一 trace 拆给多个 worker）：
+
+```powershell
+$engOut = ".\u_device_engines_all12_dp4_" + (Get-Date -Format "yyyyMMdd_HHmmss")
+python -X utf8 -B -u .\tools\u_device_engine_probe.py .\profile_ep128_cases.11.19.json --from-swimlane-dir $saved --rank dp4 --expected-cases 12 --workers 4 --out $engOut
+```
+
+该工具核对原 CSV SHA256、原 case/rank/BS/S，再用原已校验的时钟偏移与 trace SHA256 **每个对齐 case 只扫描一次 trace**，补齐原始 `Task Type`、`Accelerator Core`、engine 字段与晚到的 process/thread 名称。不会重新做四遍时钟/来源解析；只有任务身份、原来源时钟及 trace SHA256 一致的下发证据才复用。新发现但旧导出没有来源的任务明确无来源，不靠时间邻近补线。未对齐的 case 仍导出 CSV 原生类型及设备轮次，Host/来源留空；退出码 1 表示存在失败或 CSV-only case，其他成功 case 的结果会保留。
+
+输出文件（均保留内网，不生成 ZIP / Base64）：
+
+- `u_device_engines_dp4_tasks.csv`：所有原任务起止、时长、设备/stream/task 标识、原始分类证据、物理引擎/活动类型/记录视图；不能把 `Task Type=KERNEL` 或算子名含 `Aicpu` 当成物理核类型。
+- `u_device_engines_dp4_rounds.csv`：每轮/设备/类型的任务时长和、任务区间并集、跨度；`physical_timing_eligible` 明确哪些是已知物理核的原生任务记录。
+- `u_device_engines_dp4_phases.csv`：上述任务与主 HC、草稿 HC、U1–U15 的实际正时长交集，含设备任务区间并集；不生成没有交集的空组合，缺行不表示硬件 busy 为零。零时长原任务仍保留在任务表。阶段名称仍是设备边界分段，不改称 CPU 函数或等待。
+- `u_device_engines_dp4_communication_envelopes.csv`：独立通信包络/通信分析视图，避免与同一硬件任务重复相加。
+- `u_device_engines_dp4_status.csv`、`u_device_engines_dp4_summary.json`：分类覆盖、未知/冲突、时钟、复用来源状态及 case JSON 路径。状态表普通分类计数覆盖保留的目录记录（包括通信视图），不是相互独立的物理任务总数；`physical_*_tasks` 列及 JSON 的 `physical_task_counts` 另列有明确设备 ID、可信核类型和独立身份的硬件任务数。
+- `u_device_engines_dp4_cases/case-*.json`：完整任务、原生引擎字段/元数据引用、逐轮边界及所有可复用原下发证据；`--round` 只限定轮次统计，不删除目录中的原任务。
+
+原生 `AI_CPU` 才归 AICPU；`AI_CORE`、`AI_VECTOR_CORE`、`MIX_AIC/MIX_AIV` 分开保留，混合核只计一条、不拆半或复制到两类。通信分析视图和硬件视图即使名字、ID、时间一致，也分别保留，通信视图不进入物理核时间账本。空值、未知枚举和冲突不猜测；未观察到 AICPU 记录不等于硬件 AICPU 使用量为零。采样原本没记录的引擎类型不能由后处理恢复；开启 with_stack 本身也不证明设备核类型完整。
+
+时间口径遵循[官方 Task Type / Task Duration 定义](https://www.hiascend.com/doc_center/source/en/CANNCommunityEdition/900/devaids/Profiling/atlasprofiling_16_0067.html)：任务区间包含调度/执行/响应，**不是纯核计算 busy 或利用率**；多 stream 使用区间并集，并集之间仍可能重叠，不能把各引擎时间简单相加当整轮耗时或潜在收益。[`aicpu_*.csv` 官方说明](https://www.hiascend.com/document/detail/en/canncommercial/850/devaids/profiling/atlasprofiling_16_0071.html)中的详细汇总不提供 timeline，且仅覆盖数据预处理上报；本工具不会用它的 `Timestamp + Total_time` 伪造全量 AICPU 泳道。此命令导出数据表及 JSON，暂不改变原 Excel 绘图行为。
+
 **已经完成完整导出，只需给PPT提供12个case的代表轮证据时**，运行下面的轻量分享工具。它只读现有`u_swimlane_dp4.json`，不重扫CSV/trace、不重新采样；每个case选原建议轮（优先已有来源解析的轮），保存完整HC/U边界、五条Host线、该轮全部已记录子调用和来源引用闭包。新工具还保留 `device_task_links` 中已绑定到所选轮的全部任务、内部任务与逐任务来源，包括由该轮 Host 下发、但在其返回或周期结束后才执行的任务；按已有关系选取，不重新靠时间猜归属。缩小体积依靠选轮、过滤其他轮事件及去除重复字段，不按字节预算删函数/父链或裁剪所选区间；原目录规模、未选任务数及歧义上下文另有记录。错误case也保留原时钟诊断及设备侧一轮，Host保持未知；不把`PARTIAL`提升为已确认。
 
 ```powershell
