@@ -157,6 +157,7 @@ def analyze_case(item, config, base, rank, reference, round_ids=(), progress=pri
               "export_version": VERSION, "rounds": [], "trace_passes": 0}
     capture = previous = host = fresh = selected = rounds = None
     catalog_ready = False
+    needs_csv_fallback = False
     try:
         previous = load_case(reference, projection=True)
         if previous.get("case") != item["name"] or previous.get("rank") != rank:
@@ -235,8 +236,9 @@ def analyze_case(item, config, base, rank, reference, round_ids=(), progress=pri
         capture = None
     except Exception as error:
         message = type(error).__name__ + ": " + str(error)
-        # Source-parse tracebacks can retain large temporary decoder/scan trees
-        # until after fallback. Only the diagnostic message is exported.
+        # Source-parse tracebacks can retain large temporary decoder/scan trees.
+        # Python 3.10 also retains the handler's saved traceback until except
+        # exits, so only prepare the failure here; allocate fallback below.
         error.__traceback__ = None
         previous = host = fresh = selected = rounds = None
         result.update(status="ERROR", error=message)
@@ -246,10 +248,11 @@ def analyze_case(item, config, base, rank, reference, round_ids=(), progress=pri
         result["trace"] = {"status": "REJECTED_REUSE", "original_status": (result.get("trace") or {}).get("status")}
         result.pop("device_task_links", None)
         result.pop("device_engines", None)
-        if catalog_ready:
-            result["device_task_links"] = export_device_catalog(capture, result.get("rounds", []))
-            result["device_engines"] = build_engine_summary(result)
-        capture = None
+        needs_csv_fallback = catalog_ready
+    if needs_csv_fallback:
+        result["device_task_links"] = export_device_catalog(capture, result.get("rounds", []))
+        result["device_engines"] = build_engine_summary(result)
+    capture = None
     return result
 
 

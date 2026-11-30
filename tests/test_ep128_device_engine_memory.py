@@ -2,6 +2,7 @@
 
 from copy import deepcopy
 from pathlib import Path
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -51,20 +52,20 @@ class DeviceEngineMemoryTests(unittest.TestCase):
             refs,watch,load,read,export,exports = self.harness(values)
             collector, reuser, summarizer = probe.collect_host_events, probe.reuse_sources, probe.build_engine_summary
             def collect(*args, **kwargs):
-                self.assertIsNone(refs["initial_snapshot"](), "CSV snapshot overlaps the large trace scan")
+                self.assertTrue(refs["initial_snapshot"]() is None, "CSV snapshot overlaps the large trace scan")
                 result = watch("host_scan", WatchedDict(collector(*args, **kwargs)))
                 result["trace_device_events"] = watch("raw_device_events", WatchedList(result["trace_device_events"]))
                 result["events"] = watch("unused_new_host_events", WatchedList(result["events"]))
                 return result
             def reuse(*args, **kwargs):
-                self.assertIsNone(refs["host_scan"](), "Retained scan container overlaps old-proof reuse")
-                self.assertIsNone(refs["raw_device_events"](), "Original and copied device observations coexist")
-                self.assertIsNone(refs["unused_new_host_events"]())
+                self.assertTrue(refs["host_scan"]() is None, "Retained scan container overlaps old-proof reuse")
+                self.assertTrue(refs["raw_device_events"]() is None, "Original and copied device observations coexist")
+                self.assertTrue(refs["unused_new_host_events"]() is None)
                 return reuser(*args, **kwargs)
             def summarize(*args, **kwargs):
-                self.assertIsNone(refs["previous"](), "Old saved-case tree overlaps engine summary copies")
-                self.assertIsNone(refs["old_tasks"]())
-                self.assertIsNone(refs["unused_old_observations"]())
+                self.assertTrue(refs["previous"]() is None, "Old saved-case tree overlaps engine summary copies")
+                self.assertTrue(refs["old_tasks"]() is None)
+                self.assertTrue(refs["unused_old_observations"]() is None)
                 self.assertIsNotNone(refs["required_source_events"](), "Required reused proof must survive")
                 self.assertIsNotNone(refs["capture"](), "Exception fallback still requires the parsed CSV")
                 return summarizer(*args, **kwargs)
@@ -74,7 +75,7 @@ class DeviceEngineMemoryTests(unittest.TestCase):
                 result = analyze(values)
             self.assertEqual(result["status"],"READY",result.get("error"))
             self.assertEqual(exports,[False,True])
-            self.assertIsNone(refs["capture"]())
+            self.assertTrue(refs["capture"]() is None)
             self.assertEqual(result["device_task_links"]["links"],values[2]["device_task_links"]["links"])
             self.assertEqual(result["device_task_links"]["source_events"],values[2]["device_task_links"]["source_events"])
             self.assertEqual(result["host_events"],values[2]["host_events"])
@@ -84,13 +85,14 @@ class DeviceEngineMemoryTests(unittest.TestCase):
             values = fixture(Path(temporary))
             refs,watch,load,read,export,exports = self.harness(values)
             def collect(*_args, **_kwargs):
-                self.assertIsNone(refs["initial_snapshot"]())
+                self.assertTrue(refs["initial_snapshot"]() is None)
                 temporary_scan = watch("failed_scan", WatchedList([{"blob":"x"*65536}]))
                 raise MemoryError("synthetic trace collection pressure")
             def export_with_fallback_check(*args, **kwargs):
                 if exports:
-                    self.assertIsNone(refs["failed_scan"](), "Exception traceback retains the failed scan")
-                    self.assertIsNone(refs["previous"]())
+                    self.assertTrue(sys.exc_info()[0] is None, "CSV fallback must run after the exception handler exits")
+                    self.assertTrue(refs["failed_scan"]() is None, "Exception traceback retains the failed scan")
+                    self.assertTrue(refs["previous"]() is None)
                     self.assertIsNotNone(refs["capture"]())
                 return export(*args, **kwargs)
             with patch.object(probe,"load_case",new=load), patch.object(probe.core,"read_capture",new=read), \
@@ -102,7 +104,7 @@ class DeviceEngineMemoryTests(unittest.TestCase):
             self.assertEqual(exports,[False,False])
             self.assertEqual(len(result["device_task_links"]["device_tasks"]),4)
             self.assertFalse(result["device_task_links"]["links"])
-            self.assertIsNone(refs["capture"]())
+            self.assertTrue(refs["capture"]() is None)
 
     def test_summary_memory_error_keeps_capture_available_until_device_only_fallback(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -116,8 +118,9 @@ class DeviceEngineMemoryTests(unittest.TestCase):
                 if len(calls)==1:
                     temporary_summary = watch("failed_summary", WatchedList([{"blob":"x"*65536}]))
                     raise MemoryError("synthetic engine summary pressure")
-                self.assertIsNone(refs["failed_summary"]())
-                self.assertIsNone(refs["previous"]())
+                self.assertTrue(sys.exc_info()[0] is None, "Engine fallback must run after the exception handler exits")
+                self.assertTrue(refs["failed_summary"]() is None)
+                self.assertTrue(refs["previous"]() is None)
                 return summarizer(*args, **kwargs)
             with patch.object(probe,"load_case",new=load), patch.object(probe.core,"read_capture",new=read), \
                  patch.object(probe,"export_device_catalog",new=export), patch.object(probe,"build_engine_summary",new=summarize):
@@ -128,7 +131,7 @@ class DeviceEngineMemoryTests(unittest.TestCase):
             self.assertEqual(len(calls),2)
             self.assertFalse(result.get("host_events"))
             self.assertEqual(len(result["device_task_links"]["device_tasks"]),4)
-            self.assertIsNone(refs["capture"]())
+            self.assertTrue(refs["capture"]() is None)
 
 
 if __name__=="__main__":
